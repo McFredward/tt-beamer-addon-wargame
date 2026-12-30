@@ -78,8 +78,31 @@ export default defineAddon({
   name: "Wargame / RPG",
   version: "1.0.0",
   description: "Modular tabletop mode for wargames and RPG battlemaps with table calibration, Fog of War, WebGL2 FX brushes, terrain cutouts, rulers, and Battlemap Library.",
+  longDescription: "Transforms any dining or gaming table into a dynamic Tabletop RPG battlemap and miniature wargaming surface. Includes full-table calibration (rectangular, round, or oval tables), interactive Fog of War, WebGL2 FX brushes, 3D terrain cutouts, range & Line-of-Sight rulers, and optional local GPU AI battlemap tools.",
+  highlights: [
+    "Automatic and manual full-table calibration (rectangular, round, oval)",
+    "Interactive Fog of War, WebGL2 FX brushes (fire, water, poison, magic)",
+    "Measurement rulers, Line-of-Sight checks, tactical stamps, and terrain cutouts",
+    "Built-in Battlemap Library supporting static images and animated video maps",
+  ],
+  aiFeatures: [
+    {
+      title: "Battlemap Animator (Image-to-Video)",
+      description: "Turns static RPG or wargame battlemaps into seamless looping projected videos directly on your GPU.",
+      scope: "local-gpu",
+      scopeLabel: "Local GPU model",
+      optional: true,
+    },
+    {
+      title: "Battlemap Create & Edit (Inpainting)",
+      description: "Generate new top-down battlemaps from prompts or paint localized AI edits directly onto existing maps.",
+      scope: "local-gpu",
+      scopeLabel: "Local GPU model",
+      optional: true,
+    },
+  ],
   category: "wargame",
-  previewImage: "/config/boards/assets/wargame-preview.svg",
+  previewImage: "/config/boards/assets/wargame-preview.jpg",
   board: {
     id: "wargame",
     name: "Wargame / RPG",
@@ -147,8 +170,8 @@ export default defineAddon({
         allowedBaseDir: ASSETS_DIR,
       },
       {
-        route: "/config/boards/assets/wargame-preview.svg",
-        filePath: path.join(ASSETS_DIR, "wargame-preview.svg"),
+        route: "/config/boards/assets/wargame-preview.jpg",
+        filePath: path.join(ASSETS_DIR, "wargame-preview.jpg"),
         allowedBaseDir: ASSETS_DIR,
       },
     ]);
