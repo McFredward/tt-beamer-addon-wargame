@@ -2519,3 +2519,103 @@
     grid-template-columns: 1fr;
   }
 }
+
+/* Reddit OAuth Sign-In popup inside Wargame Battlemap Library */
+.bm-reddit-auth-modal {
+  max-width: 520px;
+  width: min(94vw, 520px);
+}
+
+.bm-reddit-intro {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--c-text-2);
+}
+
+.bm-reddit-status-card {
+  display: grid;
+  gap: 4px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid rgba(52, 211, 153, 0.42);
+  background: rgba(16, 185, 129, 0.1);
+}
+
+.dir-obsidian-light .bm-reddit-status-card {
+  background: #ecfdf5;
+  border-color: #6ee7b7;
+}
+
+.bm-reddit-status-card strong {
+  font-size: 13.5px;
+  color: var(--c-text);
+}
+
+.bm-reddit-status-card span {
+  font-size: 12px;
+  color: var(--c-text-2);
+}
+
+.bm-reddit-redirect-box {
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--c-border);
+  background: color-mix(in srgb, var(--c-bg) 60%, var(--c-surface));
+}
+
+.bm-reddit-redirect-lbl {
+  font-size: 11.5px;
+  color: var(--c-text-2);
+}
+
+.bm-reddit-redirect-lbl a {
+  color: var(--c-accent);
+  text-decoration: underline;
+}
+
+.bm-reddit-redirect-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.bm-reddit-redirect-row code {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--rd-font-mono, monospace);
+  font-size: 11.5px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: var(--c-bg);
+  border: 1px solid var(--c-border);
+  color: var(--c-text);
+}
+
+.bm-reddit-auth-foot {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  justify-content: flex-start;
+}
+
+.bm-source-lic.bm-source-auth-ok {
+  color: #34d399;
+}
+
+.bm-source-lic.bm-source-auth-req {
+  color: #fbbf24;
+}
+
+.dir-obsidian-light .bm-source-lic.bm-source-auth-ok {
+  color: #047857;
+}
+
+.dir-obsidian-light .bm-source-lic.bm-source-auth-req {
+  color: #b45309;
+}

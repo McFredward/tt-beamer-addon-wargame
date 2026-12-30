@@ -186,6 +186,20 @@ export function createBattlemapLibraryModal({
   let modalError = "";
   let dragDepth = 0;
 
+  // Reddit OAuth2 Sign-In popup state (self-contained inside Wargame add-on)
+  let redditAuthStatus = null;
+  let showRedditAuthPopup = false;
+  let redditAuthBusy = false;
+  let redditAuthWaiting = false;
+  let redditAuthError = "";
+  let redditAuthNotice = "";
+  let redditClientIdDraft = "";
+  let redditClientSecretDraft = "";
+  let redditAuthPollTimer = null;
+  let redditAuthPopupWin = null;
+  let redditAuthPendingSubFilter = null;
+  let redditAuthPendingMediaType = null;
+
   // Generate Battlemap from Prompt popup state
   let showGeneratePopup = false;
   let genPrompt = "";
@@ -638,7 +652,10 @@ export function createBattlemapLibraryModal({
     if (!isOpen) return;
     if (ev.key === "Escape") {
       ev.preventDefault();
-      if (animateTargetItemId && !animRunning) {
+      if (showRedditAuthPopup && !redditAuthBusy) {
+        closeRedditAuthPopup();
+        render();
+      } else if (animateTargetItemId && !animRunning) {
         animateTargetItemId = null;
         animError = "";
         render();
@@ -662,11 +679,218 @@ export function createBattlemapLibraryModal({
     }
   }
 
+  function stopRedditAuthPoll() {
+    if (redditAuthPollTimer) {
+      clearInterval(redditAuthPollTimer);
+      redditAuthPollTimer = null;
+    }
+    redditAuthWaiting = false;
+  }
+
+  function closeRedditAuthPopup() {
+    stopRedditAuthPoll();
+    showRedditAuthPopup = false;
+    redditAuthBusy = false;
+    redditAuthError = "";
+    redditAuthNotice = "";
+    redditAuthPendingSubFilter = null;
+    redditAuthPendingMediaType = null;
+  }
+
+  async function refreshRedditAuthStatus() {
+    try {
+      const data = await apiJson("/api/platform/battlemaps/sources/reddit/auth");
+      if (data?.auth) {
+        redditAuthStatus = data.auth;
+        const rdSrc = onlineSources.find(s => s.id === "reddit");
+        if (rdSrc) {
+          rdSrc.authConnected = Boolean(data.auth.connected);
+          rdSrc.authMode = data.auth.mode || null;
+          rdSrc.authUsername = data.auth.username || null;
+        }
+      }
+    } catch { /* ignore */ }
+    return redditAuthStatus;
+  }
+
+  async function finishRedditSignInSuccess(username = null) {
+    stopRedditAuthPoll();
+    const pendingSub = redditAuthPendingSubFilter;
+    const pendingMedia = redditAuthPendingMediaType;
+    showRedditAuthPopup = false;
+    redditAuthBusy = false;
+    redditAuthError = "";
+    redditAuthNotice = "";
+    redditClientSecretDraft = "";
+    redditAuthPendingSubFilter = null;
+    redditAuthPendingMediaType = null;
+    await loadOnlineSourcesOnce({ force: true });
+    await refreshRedditAuthStatus();
+    onlineSourceId = "reddit";
+    const rdSrc = onlineSources.find(s => s.id === "reddit");
+    onlineSubFilter = pendingSub || rdSrc?.subFilters?.[0]?.id || "all";
+    if (pendingMedia) onlineMediaType = pendingMedia;
+    onlineQuery = "";
+    modalError = "";
+    modalNotice = username ? `Signed in to Reddit as u/${username}.` : "Connected to Reddit OAuth.";
+    void fetchOnlineBrowse({ resetPage: true });
+  }
+
+  function onRedditOAuthWindowMessage(ev) {
+    if (ev.origin !== window.location.origin) return;
+    const msg = ev.data;
+    if (!msg || msg.type !== "ttb-reddit-oauth-done") return;
+    if (msg.ok) {
+      void finishRedditSignInSuccess(msg.username || null);
+    } else {
+      stopRedditAuthPoll();
+      redditAuthBusy = false;
+      redditAuthError = msg.error || "Reddit OAuth sign-in was cancelled or failed.";
+      render();
+    }
+  }
+
+  function openRedditAuthPopup({ subFilter = null, mediaType = null } = {}) {
+    stopRedditAuthPoll();
+    showRedditAuthPopup = true;
+    redditAuthBusy = false;
+    redditAuthError = "";
+    redditAuthNotice = "";
+    redditAuthPendingSubFilter = subFilter;
+    redditAuthPendingMediaType = mediaType;
+    render();
+    void refreshRedditAuthStatus().then(() => {
+      if (isOpen && showRedditAuthPopup) render();
+    });
+  }
+
+  async function startRedditBrowserSignIn() {
+    if (redditAuthBusy) return;
+    redditAuthBusy = true;
+    redditAuthError = "";
+    redditAuthNotice = "";
+    render();
+    try {
+      const res = await apiJson("/api/platform/battlemaps/sources/reddit/auth/start", {
+        method: "POST",
+        body: {
+          clientId: redditClientIdDraft.trim(),
+          clientSecret: redditClientSecretDraft.trim(),
+        },
+      });
+      if (!res?.authorizeUrl) throw new Error("Server did not return a Reddit authorization URL.");
+      const w = 620;
+      const h = 740;
+      const left = Math.max(0, Math.round((window.screenX || 0) + (window.outerWidth - w) / 2));
+      const top = Math.max(0, Math.round((window.screenY || 0) + (window.outerHeight - h) / 2));
+      redditAuthPopupWin = window.open(
+        res.authorizeUrl,
+        "ttb-reddit-oauth",
+        `width=${w},height=${h},left=${left},top=${top},resizable=yes,scrollbars=yes`,
+      );
+      redditAuthBusy = false;
+      redditAuthWaiting = true;
+      redditAuthNotice = redditAuthPopupWin
+        ? "Waiting for Reddit sign-in in the popup window…"
+        : "Popup blocked by browser — allow popups for localhost or open the Reddit authorization tab.";
+      render();
+
+      stopRedditAuthPoll();
+      redditAuthWaiting = true;
+      const startedAt = Date.now();
+      redditAuthPollTimer = setInterval(async () => {
+        if (!isOpen || !showRedditAuthPopup) {
+          stopRedditAuthPoll();
+          return;
+        }
+        const st = await refreshRedditAuthStatus();
+        if (st?.connected) {
+          void finishRedditSignInSuccess(st.username || null);
+          return;
+        }
+        if (Date.now() - startedAt > 5 * 60 * 1000) {
+          stopRedditAuthPoll();
+          redditAuthNotice = "";
+          redditAuthError = "Reddit sign-in timed out. Please try again.";
+          render();
+          return;
+        }
+        if (redditAuthPopupWin && redditAuthPopupWin.closed && Date.now() - startedAt > 1500) {
+          stopRedditAuthPoll();
+          redditAuthNotice = "";
+          render();
+        }
+      }, 1200);
+    } catch (err) {
+      redditAuthBusy = false;
+      redditAuthWaiting = false;
+      redditAuthError = err?.message || "Could not start Reddit OAuth sign-in.";
+      render();
+    }
+  }
+
+  async function connectRedditAppSecret() {
+    if (redditAuthBusy) return;
+    redditAuthBusy = true;
+    redditAuthError = "";
+    redditAuthNotice = "";
+    render();
+    try {
+      const res = await apiJson("/api/platform/battlemaps/sources/reddit/auth/app", {
+        method: "POST",
+        body: {
+          clientId: redditClientIdDraft.trim(),
+          clientSecret: redditClientSecretDraft.trim(),
+        },
+      });
+      if (res?.auth) redditAuthStatus = res.auth;
+      await finishRedditSignInSuccess(null);
+    } catch (err) {
+      redditAuthBusy = false;
+      redditAuthError = err?.message || "Reddit OAuth credentials could not be verified.";
+      render();
+    }
+  }
+
+  async function disconnectRedditAuth({ clearClientApp = false } = {}) {
+    if (redditAuthBusy) return;
+    redditAuthBusy = true;
+    redditAuthError = "";
+    redditAuthNotice = "";
+    render();
+    try {
+      const res = await apiJson("/api/platform/battlemaps/sources/reddit/auth", {
+        method: "DELETE",
+        body: { clearClientApp },
+      });
+      if (res?.auth) redditAuthStatus = res.auth;
+      if (clearClientApp) {
+        redditClientIdDraft = "";
+        redditClientSecretDraft = "";
+      }
+      await loadOnlineSourcesOnce({ force: true });
+      if (onlineSourceId === "reddit") {
+        onlineResults = [];
+        onlineError = "";
+      }
+      redditAuthBusy = false;
+      redditAuthNotice = clearClientApp ? "Signed out and cleared saved Reddit App credentials." : "Signed out of Reddit.";
+      render();
+    } catch (err) {
+      redditAuthBusy = false;
+      redditAuthError = err?.message || "Failed to disconnect Reddit account.";
+      render();
+    }
+  }
+
   async function loadOnlineSourcesOnce({ force = false } = {}) {
     if (onlineSourcesLoaded && !force) return;
     try {
       const data = await apiJson("/api/platform/battlemaps/sources");
       onlineSources = Array.isArray(data.sources) ? data.sources : [];
+      if (data?.redditAuth && typeof data.redditAuth === "object") {
+        redditAuthStatus = data.redditAuth;
+      }
       if (Array.isArray(data.portals) && data.portals.length) {
         onlinePortals = data.portals;
       }
@@ -1486,8 +1710,12 @@ export function createBattlemapLibraryModal({
       const nameEl = document.createElement("strong");
       nameEl.textContent = src.name;
       const licEl = document.createElement("span");
-      licEl.className = "bm-source-lic";
-      licEl.textContent = src.licenseSummary;
+      licEl.className = src.id === "reddit"
+        ? (src.authConnected ? "bm-source-lic bm-source-auth-ok" : "bm-source-lic bm-source-auth-req")
+        : "bm-source-lic";
+      licEl.textContent = src.id === "reddit"
+        ? (src.authConnected ? (src.authUsername ? `u/${src.authUsername}` : "OAuth connected") : "Sign in required")
+        : src.licenseSummary;
       nameRow.append(nameEl, licEl);
 
       const subEl = document.createElement("span");
@@ -1496,6 +1724,10 @@ export function createBattlemapLibraryModal({
       mainBtn.append(nameRow, subEl);
 
       mainBtn.addEventListener("click", () => {
+        if (src.id === "reddit" && !src.authConnected) {
+          openRedditAuthPopup({ subFilter: src.subFilters?.[0]?.id || "all" });
+          return;
+        }
         if (onlineSourceId === src.id && onlineResults.length) return;
         onlineSourceId = src.id;
         onlineSubFilter = src.subFilters?.[0]?.id || "";
@@ -1544,6 +1776,19 @@ export function createBattlemapLibraryModal({
       if (showAddCatalog) showUrlImport = false;
       render();
     });
+
+    if (onlineSourceId === "reddit") {
+      const redditAcctBtn = document.createElement("button");
+      redditAcctBtn.id = "bm-reddit-account-btn";
+      redditAcctBtn.type = "button";
+      redditAcctBtn.className = "rd-btn rd-btn-ghost bm-mini-btn";
+      const isConn = Boolean(redditAuthStatus?.connected || activeSource?.authConnected);
+      redditAcctBtn.textContent = isConn
+        ? (redditAuthStatus?.username ? `Reddit: u/${redditAuthStatus.username}` : "Reddit OAuth")
+        : "Sign in to Reddit";
+      redditAcctBtn.addEventListener("click", () => openRedditAuthPopup());
+      extraBtns.append(redditAcctBtn);
+    }
 
     extraBtns.append(urlToggle, catToggle);
     container.append(srcStrip);
@@ -1800,10 +2045,19 @@ export function createBattlemapLibraryModal({
       retry.textContent = "Retry";
       retry.addEventListener("click", () => void fetchOnlineBrowse({ resetPage: false }));
       errActions.append(retry);
+      if (onlineSourceId === "reddit") {
+        const signInRedditBtn = document.createElement("button");
+        signInRedditBtn.id = "bm-reddit-error-signin-btn";
+        signInRedditBtn.type = "button";
+        signInRedditBtn.className = "rd-btn rd-btn-primary";
+        signInRedditBtn.textContent = "Sign in with Reddit";
+        signInRedditBtn.addEventListener("click", () => openRedditAuthPopup({ subFilter: onlineSubFilter, mediaType: onlineMediaType }));
+        errActions.append(signInRedditBtn);
+      }
       if (onlineSourceId === "reddit" && onlineSources.some(s => s.id === "lemmy")) {
         const switchLemmy = document.createElement("button");
         switchLemmy.type = "button";
-        switchLemmy.className = "rd-btn rd-btn-primary";
+        switchLemmy.className = "rd-btn rd-btn-ghost";
         switchLemmy.textContent = "Browse Lemmy Battlemaps";
         switchLemmy.addEventListener("click", () => {
           onlineSourceId = "lemmy";
@@ -1839,6 +2093,11 @@ export function createBattlemapLibraryModal({
         switchRedditBtn.className = "rd-btn rd-btn-primary";
         switchRedditBtn.textContent = "Browse Reddit Animated Videos";
         switchRedditBtn.addEventListener("click", () => {
+          const rdSrc = onlineSources.find(s => s.id === "reddit");
+          if (!rdSrc?.authConnected && !redditAuthStatus?.connected) {
+            openRedditAuthPopup({ subFilter: "animated", mediaType: "video" });
+            return;
+          }
           onlineSourceId = "reddit";
           onlineSubFilter = "animated";
           onlineQuery = "";
@@ -2245,6 +2504,237 @@ export function createBattlemapLibraryModal({
     overlay.append(form);
     setTimeout(() => titleIn.focus(), 15);
     return overlay;
+  }
+
+  function buildRedditAuthPopupModal() {
+    const wrap = document.createElement("div");
+    wrap.className = "bm-edit-backdrop";
+    wrap.addEventListener("click", (ev) => {
+      if (ev.target === wrap && !redditAuthBusy) {
+        closeRedditAuthPopup();
+        render();
+      }
+    });
+
+    const card = document.createElement("div");
+    card.id = "bm-reddit-auth-modal";
+    card.className = "bm-edit-modal bm-reddit-auth-modal";
+    card.setAttribute("role", "dialog");
+    card.setAttribute("aria-modal", "true");
+    card.setAttribute("aria-label", "Sign in to Reddit Battlemaps");
+
+    const head = document.createElement("div");
+    head.className = "bm-edit-modal-head";
+    const h3 = document.createElement("h3");
+    h3.className = "bm-modal-head-title-row";
+    h3.textContent = "Reddit Battlemaps · OAuth Sign-In";
+    const xBtn = document.createElement("button");
+    xBtn.id = "bm-reddit-auth-close-btn";
+    xBtn.type = "button";
+    xBtn.className = "rd-btn rd-btn-ghost bm-close-btn";
+    xBtn.textContent = "×";
+    xBtn.disabled = redditAuthBusy;
+    xBtn.setAttribute("aria-label", "Close Reddit sign-in dialog");
+    xBtn.addEventListener("click", () => {
+      if (redditAuthBusy) return;
+      closeRedditAuthPopup();
+      render();
+    });
+    head.append(h3, xBtn);
+
+    const body = document.createElement("div");
+    body.className = "bm-edit-modal-body";
+
+    const st = redditAuthStatus || {};
+    const connected = Boolean(st.connected);
+    const localClient = st.localClient !== false;
+    const redirectUri = st.redirectUri || `${window.location.origin}/api/platform/battlemaps/sources/reddit/oauth/callback`;
+
+    if (redditAuthError) {
+      const errBanner = document.createElement("div");
+      errBanner.id = "bm-reddit-auth-error";
+      errBanner.className = "bm-banner is-error";
+      errBanner.textContent = redditAuthError;
+      body.append(errBanner);
+    }
+    if (redditAuthNotice) {
+      const noticeBanner = document.createElement("div");
+      noticeBanner.id = "bm-reddit-auth-notice";
+      noticeBanner.className = "bm-banner is-notice";
+      noticeBanner.textContent = redditAuthNotice;
+      body.append(noticeBanner);
+    }
+
+    if (connected) {
+      const statusBox = document.createElement("div");
+      statusBox.className = "bm-reddit-status-card is-connected";
+      const sTitle = document.createElement("strong");
+      sTitle.textContent = st.mode === "user"
+        ? (st.username ? `Connected as u/${st.username}` : "Connected with Reddit account")
+        : "Connected via Reddit OAuth App";
+      const sMeta = document.createElement("span");
+      sMeta.textContent = st.clientIdPreview
+        ? `OAuth2 Client ID: ${st.clientIdPreview}${st.fromEnv ? " (environment)" : ""}`
+        : "OAuth2 active for oauth.reddit.com";
+      statusBox.append(sTitle, sMeta);
+      body.append(statusBox);
+    } else {
+      const intro = document.createElement("p");
+      intro.className = "bm-reddit-intro";
+      intro.textContent = "Reddit requires an authenticated OAuth2 session to browse r/battlemaps, r/dndmaps, r/FantasyMaps, and animated battlemaps. Credentials and tokens are stored locally on this PC only.";
+      body.append(intro);
+    }
+
+    if (!localClient) {
+      const remoteHint = document.createElement("p");
+      remoteHint.className = "bm-reddit-intro";
+      remoteHint.textContent = "For security, Reddit OAuth sign-in must be completed on the host PC (localhost). Once signed in there, every phone or tablet on your network can browse Reddit Battlemaps automatically.";
+      body.append(remoteHint);
+    } else if (!connected) {
+      const redirectWrap = document.createElement("div");
+      redirectWrap.className = "bm-reddit-redirect-box";
+      const redLbl = document.createElement("span");
+      redLbl.className = "bm-reddit-redirect-lbl";
+      redLbl.innerHTML = 'OAuth Redirect URI (set in <a href="https://www.reddit.com/prefs/apps" target="_blank" rel="noopener noreferrer">reddit.com/prefs/apps</a>):';
+      const redRow = document.createElement("div");
+      redRow.className = "bm-reddit-redirect-row";
+      const redCode = document.createElement("code");
+      redCode.id = "bm-reddit-redirect-uri";
+      redCode.textContent = redirectUri;
+      const copyBtn = document.createElement("button");
+      copyBtn.type = "button";
+      copyBtn.className = "rd-btn rd-btn-ghost bm-mini-btn";
+      copyBtn.textContent = "Copy";
+      copyBtn.addEventListener("click", async () => {
+        try {
+          await navigator.clipboard.writeText(redirectUri);
+          copyBtn.textContent = "Copied";
+          setTimeout(() => { copyBtn.textContent = "Copy"; }, 1600);
+        } catch { /* ignore */ }
+      });
+      redRow.append(redCode, copyBtn);
+      redirectWrap.append(redLbl, redRow);
+      body.append(redirectWrap);
+
+      const idField = document.createElement("label");
+      idField.className = "bm-field";
+      const idLbl = document.createElement("span");
+      idLbl.textContent = st.hasClientId
+        ? `Reddit OAuth Client ID (saved: ${st.clientIdPreview})`
+        : "Reddit OAuth Client ID";
+      const idInput = document.createElement("input");
+      idInput.id = "bm-reddit-client-id";
+      idInput.type = "text";
+      idInput.autocomplete = "off";
+      idInput.placeholder = st.hasClientId ? "Leave blank to reuse saved Client ID" : "Paste your Reddit app Client ID";
+      idInput.value = redditClientIdDraft;
+      idInput.disabled = redditAuthBusy;
+      idInput.addEventListener("input", () => { redditClientIdDraft = idInput.value; });
+      idField.append(idLbl, idInput);
+
+      const secretField = document.createElement("label");
+      secretField.className = "bm-field";
+      const secretLbl = document.createElement("span");
+      secretLbl.textContent = st.hasClientSecret
+        ? "Client Secret (saved — leave blank to keep, or empty for Installed app)"
+        : "Client Secret (optional for Installed apps; required for Web/Script apps)";
+      const secretInput = document.createElement("input");
+      secretInput.id = "bm-reddit-client-secret";
+      secretInput.type = "password";
+      secretInput.autocomplete = "off";
+      secretInput.placeholder = st.hasClientSecret ? "Saved locally" : "Optional secret";
+      secretInput.value = redditClientSecretDraft;
+      secretInput.disabled = redditAuthBusy;
+      secretInput.addEventListener("input", () => { redditClientSecretDraft = secretInput.value; });
+      secretField.append(secretLbl, secretInput);
+
+      body.append(idField, secretField);
+    }
+
+    const foot = document.createElement("div");
+    foot.className = "bm-edit-modal-foot bm-reddit-auth-foot";
+
+    if (connected) {
+      const browseBtn = document.createElement("button");
+      browseBtn.id = "bm-reddit-browse-now-btn";
+      browseBtn.type = "button";
+      browseBtn.className = "rd-btn rd-btn-primary";
+      browseBtn.textContent = "Browse Reddit Battlemaps";
+      browseBtn.addEventListener("click", () => {
+        const sub = redditAuthPendingSubFilter || onlineSources.find(s => s.id === "reddit")?.subFilters?.[0]?.id || "all";
+        const media = redditAuthPendingMediaType;
+        closeRedditAuthPopup();
+        onlineSourceId = "reddit";
+        onlineSubFilter = sub;
+        if (media) onlineMediaType = media;
+        void fetchOnlineBrowse({ resetPage: true });
+      });
+      foot.append(browseBtn);
+
+      if (localClient) {
+        const signOutBtn = document.createElement("button");
+        signOutBtn.id = "bm-reddit-signout-btn";
+        signOutBtn.type = "button";
+        signOutBtn.className = "rd-btn rd-btn-ghost";
+        signOutBtn.disabled = redditAuthBusy;
+        signOutBtn.textContent = "Sign out";
+        signOutBtn.addEventListener("click", () => void disconnectRedditAuth({ clearClientApp: false }));
+        foot.append(signOutBtn);
+
+        if (!st.fromEnv) {
+          const clearBtn = document.createElement("button");
+          clearBtn.id = "bm-reddit-clear-app-btn";
+          clearBtn.type = "button";
+          clearBtn.className = "rd-btn rd-btn-ghost";
+          clearBtn.disabled = redditAuthBusy;
+          clearBtn.textContent = "Forget App ID";
+          clearBtn.addEventListener("click", () => void disconnectRedditAuth({ clearClientApp: true }));
+          foot.append(clearBtn);
+        }
+      }
+    } else {
+      if (localClient) {
+        const signInBtn = document.createElement("button");
+        signInBtn.id = "bm-reddit-oauth-signin-btn";
+        signInBtn.type = "button";
+        signInBtn.className = "rd-btn rd-btn-primary";
+        signInBtn.disabled = redditAuthBusy;
+        signInBtn.textContent = redditAuthWaiting ? "Waiting for Reddit…" : "Sign in with Reddit";
+        signInBtn.addEventListener("click", () => void startRedditBrowserSignIn());
+        foot.append(signInBtn);
+
+        const appBtn = document.createElement("button");
+        appBtn.id = "bm-reddit-oauth-app-btn";
+        appBtn.type = "button";
+        appBtn.className = "rd-btn rd-btn-ghost";
+        appBtn.disabled = redditAuthBusy;
+        appBtn.textContent = "Connect with App Secret";
+        appBtn.title = "Use Client ID + Client Secret (client_credentials) without opening Reddit login";
+        appBtn.addEventListener("click", () => void connectRedditAppSecret());
+        foot.append(appBtn);
+      }
+
+      if (onlineSources.some(s => s.id === "lemmy")) {
+        const lemmyBtn = document.createElement("button");
+        lemmyBtn.id = "bm-reddit-use-lemmy-btn";
+        lemmyBtn.type = "button";
+        lemmyBtn.className = "rd-btn rd-btn-ghost";
+        lemmyBtn.disabled = redditAuthBusy;
+        lemmyBtn.textContent = "Use Lemmy instead";
+        lemmyBtn.addEventListener("click", () => {
+          closeRedditAuthPopup();
+          onlineSourceId = "lemmy";
+          onlineSubFilter = "all";
+          onlineQuery = "";
+          void fetchOnlineBrowse({ resetPage: true });
+        });
+        foot.append(lemmyBtn);
+      }
+    }
+
+    card.append(head, body, foot);
+    wrap.append(card);
+    return wrap;
   }
 
   function buildGeneratePopupModal(categories) {
@@ -3565,7 +4055,9 @@ export function createBattlemapLibraryModal({
     dropOverlay.innerHTML = "<span>Drop images, videos, .zip packs, or .dd2vtt files to add to your Battlemap Library</span>";
 
     dialog.append(header, banners, body, dropOverlay);
-    if (animateItem) {
+    if (showRedditAuthPopup) {
+      backdrop.replaceChildren(dialog, buildRedditAuthPopupModal());
+    } else if (animateItem) {
       backdrop.replaceChildren(dialog, buildAnimatePopupModal(animateItem, allLibItems));
     } else if (showGeneratePopup) {
       backdrop.replaceChildren(dialog, buildGeneratePopupModal(categories));
@@ -3611,6 +4103,7 @@ export function createBattlemapLibraryModal({
     const backdrop = ensureBackdrop();
     backdrop.hidden = false;
     document.addEventListener("keydown", onGlobalKeyDown);
+    window.addEventListener("message", onRedditOAuthWindowMessage);
     window.addEventListener("tt-beamer:ai-models-updated", onAiStatusChanged);
     window.addEventListener("tt-beamer:ai-prefs-updated", onAiStatusChanged);
     void onRefreshLibrary?.({ silent: true });
@@ -3626,7 +4119,12 @@ export function createBattlemapLibraryModal({
     stopAllHoverVideos();
     stopGeneratePoll();
     stopAnimatePoll();
+    stopRedditAuthPoll();
     isOpen = false;
+    showRedditAuthPopup = false;
+    redditAuthBusy = false;
+    redditAuthError = "";
+    redditAuthNotice = "";
     showGeneratePopup = false;
     animateTargetItemId = null;
     versionsModalRootId = null;
@@ -3640,6 +4138,7 @@ export function createBattlemapLibraryModal({
     modalNotice = "";
     dragDepth = 0;
     document.removeEventListener("keydown", onGlobalKeyDown);
+    window.removeEventListener("message", onRedditOAuthWindowMessage);
     window.removeEventListener("tt-beamer:ai-models-updated", onAiStatusChanged);
     window.removeEventListener("tt-beamer:ai-prefs-updated", onAiStatusChanged);
     if (backdropEl) {

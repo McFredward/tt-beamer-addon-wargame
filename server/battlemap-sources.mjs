@@ -125,12 +125,18 @@ function makeCache() {
       }
       map.set(key, { value, expiresAt: Date.now() + ttlMs });
     },
+    deleteByPrefix(prefix) {
+      for (const k of [...map.keys()]) {
+        if (String(k).startsWith(prefix)) map.delete(k);
+      }
+    },
   };
 }
 
 export function createBattlemapSourcesService({
   fetchFn = globalThis.fetch,
   libraryService = null,
+  redditAuth = null,
   allowPrivateUrls = false,
   upstreamCooldownMs = 20_000,
   redditClientId = process.env.TT_BEAMER_REDDIT_CLIENT_ID || "",
@@ -572,9 +578,12 @@ export function createBattlemapSourcesService({
     };
   }
 
-  async function getRedditOAuthAccessToken() {
+  async function getRedditOAuthAccessToken({ forceRefresh = false } = {}) {
+    if (redditAuth?.getAccessToken) {
+      return redditAuth.getAccessToken({ forceRefresh });
+    }
     if (!redditClientId || !redditClientSecret) return null;
-    if (redditOAuthToken.token && Date.now() < redditOAuthToken.expiresAt - 30_000) {
+    if (!forceRefresh && redditOAuthToken.token && Date.now() < redditOAuthToken.expiresAt - 30_000) {
       return redditOAuthToken.token;
     }
     const auth = Buffer.from(`${redditClientId}:${redditClientSecret}`).toString("base64");
@@ -610,7 +619,7 @@ export function createBattlemapSourcesService({
     const safeSub = REDDIT_ALLOWED_SUBS.has(sub) ? sub : "battlemaps";
     const safeLimit = Math.min(45, Math.max(15, Number(limit) || 40));
 
-    // Optional path 1: Official Reddit OAuth2 API when operator configured client credentials
+    // Primary path 1: Official Reddit OAuth2 API (User OAuth sign-in or App credentials)
     const oauthToken = await getRedditOAuthAccessToken();
     if (oauthToken) {
       const params = new URLSearchParams({ limit: String(Math.min(80, safeLimit * 2)), raw_json: "1" });
@@ -623,16 +632,41 @@ export function createBattlemapSourcesService({
       } else {
         oauthUrl = `https://oauth.reddit.com/r/${encodeURIComponent(safeSub)}/hot.json?${params.toString()}`;
       }
+      const cacheKey = `reddit-oauth:${safeSub}:${query.trim().toLowerCase()}:${safeLimit}`;
       try {
         const { data } = await fetchJson(oauthUrl, {
           headers: { Authorization: `Bearer ${oauthToken}` },
           ttlMs: CACHE_TTL_MS,
-          cacheKey: `reddit-oauth:${safeSub}:${query.trim().toLowerCase()}:${safeLimit}`,
+          cacheKey,
         });
         const children = Array.isArray(data?.data?.children) ? data.data.children : [];
         return children.map(ch => ch?.data).filter(Boolean);
-      } catch {
-        /* fall back cleanly to public Reddit archive APIs */
+      } catch (oauthErr) {
+        // Retry once with a forced token refresh on 401
+        if (String(oauthErr?.message || "").includes("401")) {
+          const refreshed = await getRedditOAuthAccessToken({ forceRefresh: true });
+          if (refreshed && refreshed !== oauthToken) {
+            try {
+              const { data } = await fetchJson(oauthUrl, {
+                headers: { Authorization: `Bearer ${refreshed}` },
+                ttlMs: CACHE_TTL_MS,
+                cacheKey,
+              });
+              const children = Array.isArray(data?.data?.children) ? data.data.children : [];
+              return children.map(ch => ch?.data).filter(Boolean);
+            } catch (retryErr) {
+              const authErr = new Error("Reddit OAuth session expired. Please sign in to Reddit again.");
+              authErr.authRequired = true;
+              authErr.statusCode = 401;
+              throw authErr;
+            }
+          }
+          const authErr = new Error("Reddit OAuth session expired. Please sign in to Reddit again.");
+          authErr.authRequired = true;
+          authErr.statusCode = 401;
+          throw authErr;
+        }
+        /* fall back cleanly to public Reddit archive APIs if transient upstream error */
       }
     }
 
@@ -761,11 +795,14 @@ export function createBattlemapSourcesService({
     }
 
     if (rawPosts.length === 0 && subErrors.length > 0) {
-      throw new Error(
-        "Reddit public archive APIs (Arctic Shift / PullPush) are currently unavailable. "
-        + "Try again later, browse Lemmy Battlemaps / Dyson Logos / Dice Grimorium, "
-        + "or configure Reddit OAuth credentials.",
+      const authErr = subErrors.find(e => e?.authRequired);
+      if (authErr) throw authErr;
+      const err = new Error(
+        "Reddit requires signing in with Reddit OAuth (public archive APIs are currently unavailable). "
+        + "Sign in to Reddit or browse Lemmy Battlemaps / Dyson Logos / Dice Grimorium.",
       );
+      err.authRequired = true;
+      throw err;
     }
 
     const seenKeys = new Set();
@@ -1033,6 +1070,20 @@ export function createBattlemapSourcesService({
 
   async function listSources() {
     const customCatalogs = libraryService ? await libraryService.getCustomCatalogs() : [];
+    const redditStatus = redditAuth?.getPublicStatus
+      ? await redditAuth.getPublicStatus()
+      : { connected: Boolean(redditClientId && redditClientSecret), mode: redditClientId && redditClientSecret ? "app" : null, username: null };
+    const builtinSources = BUILTIN_SOURCES.map(src => (
+      src.id === "reddit"
+        ? {
+          ...src,
+          requiresAuth: true,
+          authConnected: Boolean(redditStatus?.connected),
+          authMode: redditStatus?.mode || null,
+          authUsername: redditStatus?.username || null,
+        }
+        : src
+    ));
     const customSources = customCatalogs.map(c => ({
       id: c.id,
       name: c.name,
@@ -1044,9 +1095,17 @@ export function createBattlemapSourcesService({
       subFilters: [],
     }));
     return {
-      sources: [...BUILTIN_SOURCES, ...customSources],
+      sources: [...builtinSources, ...customSources],
       portals: EXTERNAL_PORTAL_LINKS,
+      redditAuth: redditStatus,
     };
+  }
+
+  function invalidateRedditCache() {
+    cache.deleteByPrefix("reddit-oauth:");
+    upstreamDownUntil.delete("arctic-shift");
+    upstreamDownUntil.delete("pullpush");
+    redditOAuthToken = { token: "", expiresAt: 0 };
   }
 
   async function browse({ source = "dysonlogos", query = "", subFilter = "", mediaType = "all", page = 1, perPage = 24 } = {}) {
@@ -1129,5 +1188,6 @@ export function createBattlemapSourcesService({
     listSources,
     browse,
     downloadToLibrary,
+    invalidateRedditCache,
   };
 }
