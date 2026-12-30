@@ -1,6 +1,6 @@
 // TableTop Beamer Official SDK Add-on: Wargame / RPG
 // Self-contained add-on bundling the Wargame / RPG tabletop mode, Battlemap Library,
-// Online Map Sources, Reusable Kits, Roster Importer, Solo AI Director, and modular
+// Online Map Sources, Reusable Kits, local GPU AI tools, and modular
 // Dashboard / Overlay / HUD client modules.
 
 import { mkdir } from "node:fs/promises";
@@ -9,8 +9,6 @@ import { fileURLToPath } from "node:url";
 import { createStaticAssetHandler, defineAddon } from "../../src/server/addon-sdk.mjs";
 import { createAiLocalModelsManager } from "./server/ai-local-models.mjs";
 import { BUILTIN_KITS, mergeKitIntoBoard } from "./server/platform-kits.mjs";
-import { rosterImporterExtension } from "./server/roster-importer.mjs";
-import { soloAiDirectorExtension } from "./server/solo-ai-director.mjs";
 import { createWargameRouteHandler } from "./server/wargame-routes.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -78,7 +76,7 @@ let activeAiLocalModels = null;
 export default defineAddon({
   id: "wargame",
   name: "Wargame / RPG",
-  version: "1.0.3",
+  version: "1.0.4",
   repository: "McFredward/tt-beamer-addon-wargame",
   description: "Modular tabletop mode for wargames and RPG battlemaps with table calibration, Fog of War, WebGL2 FX brushes, terrain cutouts, rulers, and Battlemap Library.",
   longDescription: "Transforms any dining or gaming table into a dynamic Tabletop RPG battlemap and miniature wargaming surface. Includes full-table calibration (rectangular, round, or oval tables), interactive Fog of War, WebGL2 FX brushes, 3D terrain cutouts, range & Line-of-Sight rulers, and optional local GPU AI battlemap tools.",
@@ -183,9 +181,6 @@ export default defineAddon({
         allowedBaseDir: ASSETS_DIR,
       },
     ]);
-
-    hostApi.registerSubExtension?.(rosterImporterExtension);
-    hostApi.registerSubExtension?.(soloAiDirectorExtension);
 
     const rootDir = hostApi.rootDir || process.cwd();
     const aiLocalModels = createAiLocalModelsManager({

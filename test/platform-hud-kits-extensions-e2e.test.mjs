@@ -1,8 +1,6 @@
 // Realistic End-to-End Scenario Tests (Steps 1-5):
 //   - Blank Physical-Scale Board creation + Reusable Kit Export/Import across games
 //   - Declarative HUD + Board State + State Triggers + Generic State-Escalated Ambience
-//   - Real OPR Army Forge & NewRecruit Warhammer 40k Roster Import + Unit Range/Cone Projection
-//   - Occlusion-Aware Solo AI Director (detecting Ghost-Memory targets behind 3D ruins + LoS)
 //   - Live HTTP API (/api/platform/*) + Multi-Client WebSocket Sync (Player A & Player B)
 //   - Platform Overlay & HUD Canvas Rendering Verification (3D destination-out clipping on projector output!)
 
@@ -23,8 +21,6 @@ import { BUILTIN_KITS, exportKitFromBoard, mergeKitIntoBoard } from "../server/p
 import { createGenericAiTtsService, createPlatformExtensionHost } from "../../../src/server/platform-extensions.mjs";
 import { createPlatformRouteHandler } from "../../../src/server/platform-routes.mjs";
 import wargameAddon from "../index.mjs";
-import { rosterImporterExtension } from "../server/roster-importer.mjs";
-import { soloAiDirectorExtension } from "../server/solo-ai-director.mjs";
 import platformOverlay from "../page/runtime-platform-overlay.js";
 import platformHud from "../page/runtime-platform-hud.js";
 
@@ -144,19 +140,18 @@ async function reqJson(baseUrl, pathname, { method = "GET", body = null } = {}) 
   return { status: res.status, data };
 }
 
-test("Scenario F: Full Wargame & RPG Platform E2E flow (Boards, Kits, Triggers, OPR/40k Rosters, Solo AI, Ambience)", async () => {
+test("Scenario F: Full Wargame & RPG Platform E2E flow (Boards, Kits, Triggers, 3D Occlusion, Ambience)", async () => {
   const env = createTestPlatformServer();
   await new Promise(resolve => env.server.listen(0, "127.0.0.1", resolve));
   const { port } = env.server.address();
   const baseUrl = `http://127.0.0.1:${port}`;
 
   try {
-    // 1. Catalog lists generic presets, builtin kits, and both reference extensions
+    // 1. Catalog lists generic presets, builtin kits, and wargame add-on
     const cat = await reqJson(baseUrl, "/api/platform/catalog");
     assert.equal(cat.status, 200);
     assert.ok(cat.data.physicalSizePresets.length >= 5);
-    assert.ok(cat.data.extensions.some(e => e.id === "roster-importer"));
-    assert.ok(cat.data.extensions.some(e => e.id === "solo-ai-director"));
+    assert.ok(cat.data.extensions.some(e => e.id === "wargame"));
 
     // 2. Create a blank 44"x30" battlefield board with Tactical Battlefield Kit + Alternating Skirmish HUD
     const created = await reqJson(baseUrl, "/api/platform/boards/create", {
@@ -256,113 +251,7 @@ test("Scenario F: Full Wargame & RPG Platform E2E flow (Boards, Kits, Triggers, 
     assert.equal(sceneR2.mix.layers.some(([p]) => p === "/resources/sounds/ambience/nemesis-cabin-fire.ogg"), false);
     assert.equal(sceneR3.mix.layers.some(([p]) => p === "/resources/sounds/ambience/nemesis-cabin-fire.ogg"), true);
 
-    // 6. Import realistic OPR Army Forge JSON for Player A + NewRecruit 40k JSON for Player B
-    const oprImport = await reqJson(baseUrl, "/api/platform/extensions/roster-importer/action", {
-      method: "POST",
-      body: {
-        boardId: "opr-test-table",
-        action: "import-roster",
-        payload: {
-          role: "player-a",
-          data: {
-            name: "Battle Brothers 1000pt",
-            listPoints: 1000,
-            units: [
-              {
-                id: "bb-squad",
-                name: "Battle Brothers",
-                size: 5,
-                quality: 3,
-                defense: 3,
-                rules: [{ name: "Fearless" }, { name: "Ambush" }],
-                loadout: [
-                  { name: "Heavy Rifle", range: 24, attacks: 1, specialRules: [{ name: "AP", rating: 1 }] },
-                  { name: "Missile Launcher", range: 30, attacks: 1, specialRules: [{ name: "Blast", rating: 3 }] },
-                ],
-              },
-              {
-                id: "bb-bikers",
-                name: "Brother Bikers",
-                size: 3,
-                quality: 3,
-                defense: 3,
-                rules: [{ name: "Fast" }, { name: "Tough", rating: 3 }],
-                loadout: [{ name: "Twin Heavy Rifle", range: 24, attacks: 2, specialRules: [] }],
-              },
-            ],
-          },
-        },
-      },
-    });
-    assert.equal(oprImport.status, 200);
-    assert.equal(oprImport.data.result.roster.units[0].auras[0].radiusIn, 9, "Ambush rule creates 9\" aura");
-    assert.equal(oprImport.data.result.roster.units[1].moveIn, 8, "Fast rule sets 8\" move");
-    assert.equal(oprImport.data.result.roster.units[1].maxWounds, 9, "3 models x Tough(3) = 9 wounds");
-
-    const nrImport = await reqJson(baseUrl, "/api/platform/extensions/roster-importer/action", {
-      method: "POST",
-      body: {
-        boardId: "opr-test-table",
-        action: "import-roster",
-        payload: {
-          role: "player-b",
-          data: {
-            roster: {
-              name: "Space Marines Patrol",
-              gameSystemName: "Warhammer 40,000 10th Edition",
-              forces: [{
-                selections: [{
-                  id: "infernus-1",
-                  name: "Infernus Squad",
-                  type: "unit",
-                  number: 5,
-                  profiles: [
-                    { typeName: "Unit", name: "Infernus Marine", characteristics: [{ name: "M", $text: '6"' }, { name: "W", $text: "2" }] },
-                    { typeName: "Ranged Weapons", name: "Pyreblaster", characteristics: [{ name: "Range", $text: '12"' }, { name: "A", $text: "D6" }, { name: "Keywords", $text: "Ignores Cover, Torrent" }] },
-                  ],
-                }],
-              }],
-            },
-          },
-        },
-      },
-    });
-    assert.equal(nrImport.status, 200);
-    assert.equal(nrImport.data.result.roster.units[0].weapons[0].cone, true, "Torrent keyword creates flamer cone template");
-
-    // Project the Pyreblaster flamer cone directly onto the tabletop
-    const projCone = await reqJson(baseUrl, "/api/platform/extensions/roster-importer/action", {
-      method: "POST",
-      body: {
-        boardId: "opr-test-table",
-        action: "project-unit-range",
-        payload: { role: "player-b", unitId: "infernus-1", mode: "weapon", weaponName: "Pyreblaster", center: [0.3, 0.7], rotationDeg: -45 },
-      },
-    });
-    assert.equal(projCone.status, 200);
-    assert.equal(projCone.data.result.stamp.kind, "cone");
-    assert.equal(projCone.data.result.stamp.length, 12);
-
-    // 7. Run Occlusion-Aware Solo AI Director: Player unit is tucked in camera blind spot behind the central ruin!
-    const aiTurn = await reqJson(baseUrl, "/api/platform/extensions/solo-ai-director/action", {
-      method: "POST",
-      body: {
-        boardId: "opr-test-table",
-        action: "plan-activation",
-        payload: {
-          speak: true,
-          aiUnits: [{ id: "ai-1", name: "Hive Warriors", moveIn: 6, rushIn: 12, position: [0.50, 0.25], weapons: [{ name: "Bio-Cannon", rangeIn: 24 }] }],
-          playerUnits: [{ id: "p-1", name: "Battle Brothers", position: [0.50, 0.51], objectHeight: 1.2, trackingStatus: "occluded" }],
-          objectives: [{ id: "obj-c", name: "Center Objective", position: [0.50, 0.50], owner: "player-a" }],
-        },
-      },
-    });
-    assert.equal(aiTurn.status, 200);
-    assert.equal(aiTurn.data.result.plan.requiresConfirmation, true, "AI must request confirmation when target is occluded in camera blind spot");
-    assert.ok(aiTurn.data.result.highlights.length >= 2, "AI projects unit + movement arrow + target highlights");
-    assert.equal(env.spokenTexts.length, 2, "Generic TTS narrated the Solo AI command");
-
-    // 8. Scan My Table (Camera Snapshot) updates surface background
+    // 6. Scan My Table (Camera Snapshot) updates surface background
     const snapRes = await reqJson(baseUrl, "/api/platform/surface/snapshot", {
       method: "POST",
       body: { boardId: "opr-test-table" },
