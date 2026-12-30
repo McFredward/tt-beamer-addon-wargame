@@ -2,8 +2,9 @@
 // Connects cleanly (no API keys required; optional Reddit OAuth2 supported) to:
 //   - Dyson Logos (WordPress.com Public REST API — 2,200+ hand-drawn RPG battlemaps, 746+ commercial-free)
 //   - Dice Grimorium (WordPress REST API — 390+ full-color fantasy battlemaps + Public.zip downloads)
-//   - Reddit Battlemaps (Arctic Shift Public Archive API / optional Reddit OAuth2 — r/battlemaps, r/dndmaps,
-//     r/FantasyMaps, r/Star_Wars_Maps, r/dungeondraft + animated video posts)
+//   - Lemmy Battlemaps (Open Lemmy Public JSON API — battlemaps@sh.itjust.works & battlemaps@lemmy.world)
+//   - Reddit Battlemaps (Arctic Shift / PullPush Public Archive APIs or optional Reddit OAuth2 — r/battlemaps,
+//     r/dndmaps, r/FantasyMaps, r/Star_Wars_Maps, r/dungeondraft + animated video posts)
 //   - Custom Catalogs (tt-beamer.map-catalog.v1 JSON feeds & public GitHub map repositories)
 
 import path from "node:path";
@@ -50,6 +51,19 @@ const BUILTIN_SOURCES = Object.freeze([
       { id: "dungeon", label: "Dungeon & Cave" },
       { id: "snow", label: "Snow & Ice" },
       { id: "town", label: "Town & Tavern" },
+    ],
+  }),
+  Object.freeze({
+    id: "lemmy",
+    name: "Lemmy Battlemaps",
+    subtitle: "Community RPG battlemaps from battlemaps@sh.itjust.works & battlemaps@lemmy.world",
+    licenseSummary: "Creator Rights · Personal Play",
+    kind: "community",
+    mediaTypes: ["image"],
+    subFilters: [
+      { id: "all", label: "All Communities" },
+      { id: "battlemaps@sh.itjust.works", label: "battlemaps@sh.itjust.works" },
+      { id: "battlemaps@lemmy.world", label: "battlemaps@lemmy.world" },
     ],
   }),
   Object.freeze({
@@ -118,13 +132,35 @@ export function createBattlemapSourcesService({
   fetchFn = globalThis.fetch,
   libraryService = null,
   allowPrivateUrls = false,
+  upstreamCooldownMs = 20_000,
   redditClientId = process.env.TT_BEAMER_REDDIT_CLIENT_ID || "",
   redditClientSecret = process.env.TT_BEAMER_REDDIT_CLIENT_SECRET || "",
 } = {}) {
   const cache = makeCache();
+  const upstreamDownUntil = new Map();
   let redditOAuthToken = { token: "", expiresAt: 0 };
 
-  async function fetchJson(url, { timeoutMs = 12000, ttlMs = CACHE_TTL_MS, cacheKey = null, headers = null } = {}) {
+  function isUpstreamCoolingDown(key) {
+    const until = upstreamDownUntil.get(key) || 0;
+    if (!until) return false;
+    if (Date.now() >= until) {
+      upstreamDownUntil.delete(key);
+      return false;
+    }
+    return true;
+  }
+
+  function markUpstreamDown(key) {
+    if (upstreamCooldownMs > 0) {
+      upstreamDownUntil.set(key, Date.now() + upstreamCooldownMs);
+    }
+  }
+
+  function markUpstreamHealthy(key) {
+    upstreamDownUntil.delete(key);
+  }
+
+  async function fetchJson(url, { timeoutMs = 12000, ttlMs = CACHE_TTL_MS, cacheKey = null, headers = null, redirect = "follow" } = {}) {
     const key = cacheKey || url;
     const cached = cache.get(key);
     if (cached) return cached;
@@ -134,6 +170,7 @@ export function createBattlemapSourcesService({
     const timer = setTimeout(() => ctrl.abort(), timeoutMs);
     try {
       const resp = await fetchFn(url, {
+        redirect,
         headers: {
           "User-Agent": USER_AGENT,
           "Accept": "application/json",
@@ -600,54 +637,69 @@ export function createBattlemapSourcesService({
     }
 
     // Default zero-config path 2: Arctic Shift Public Archive API (keep limit <= 40 so queries stay fast & reliable)
-    if (query.trim()) {
-      const qParams = new URLSearchParams({
+    let lastError = null;
+    if (!isUpstreamCoolingDown("arctic-shift")) {
+      if (query.trim()) {
+        const qParams = new URLSearchParams({
+          subreddit: safeSub,
+          title: query.trim(),
+          limit: String(Math.min(35, safeLimit)),
+          sort: "desc",
+        });
+        try {
+          const { data } = await fetchJson(`https://arctic-shift.photon-reddit.com/api/posts/search?${qParams.toString()}`, {
+            timeoutMs: 4500,
+            ttlMs: CACHE_TTL_MS,
+            redirect: "manual",
+          });
+          markUpstreamHealthy("arctic-shift");
+          const rows = Array.isArray(data?.data) ? data.data : [];
+          if (rows.length > 0) return rows;
+        } catch (err) {
+          lastError = err;
+          /* title search can time out on Arctic Shift -> try recent listing + local filter / PullPush fallback */
+        }
+      }
+
+      const baseParams = new URLSearchParams({
         subreddit: safeSub,
-        title: query.trim(),
-        limit: String(Math.min(35, safeLimit)),
+        limit: String(safeLimit),
         sort: "desc",
       });
+      const baseUrl = `https://arctic-shift.photon-reddit.com/api/posts/search?${baseParams.toString()}`;
       try {
-        const { data } = await fetchJson(`https://arctic-shift.photon-reddit.com/api/posts/search?${qParams.toString()}`, {
-          timeoutMs: 8000,
-          ttlMs: CACHE_TTL_MS,
-        });
+        const { data } = await fetchJson(baseUrl, { timeoutMs: 4500, ttlMs: CACHE_TTL_MS, redirect: "manual" });
+        markUpstreamHealthy("arctic-shift");
         const rows = Array.isArray(data?.data) ? data.data : [];
         if (rows.length > 0) return rows;
-      } catch {
-        /* title search can time out on Arctic Shift -> try recent listing + local filter / PullPush fallback */
+      } catch (err) {
+        markUpstreamDown("arctic-shift");
+        lastError = err;
       }
-    }
-
-    const baseParams = new URLSearchParams({
-      subreddit: safeSub,
-      limit: String(safeLimit),
-      sort: "desc",
-    });
-    const baseUrl = `https://arctic-shift.photon-reddit.com/api/posts/search?${baseParams.toString()}`;
-    let lastError = null;
-    try {
-      const { data } = await fetchJson(baseUrl, { timeoutMs: 10_000, ttlMs: CACHE_TTL_MS });
-      const rows = Array.isArray(data?.data) ? data.data : [];
-      if (rows.length > 0) return rows;
-    } catch (err) {
-      lastError = err;
+    } else {
+      lastError = new Error("Arctic Shift archive API is temporarily unreachable");
     }
 
     // Automatic resilient fallback 3: PullPush Public Reddit Archive API (handles Arctic Shift transient 422 timeouts!)
-    try {
-      const ppParams = new URLSearchParams({
-        subreddit: safeSub,
-        size: String(safeLimit),
-        sort: "desc",
-      });
-      if (query.trim()) ppParams.set("q", query.trim());
-      const ppUrl = `https://api.pullpush.io/reddit/search/submission/?${ppParams.toString()}`;
-      const { data } = await fetchJson(ppUrl, { timeoutMs: 10_000, ttlMs: CACHE_TTL_MS });
-      const rows = Array.isArray(data?.data) ? data.data : [];
-      if (rows.length > 0) return rows;
-    } catch (ppErr) {
-      if (!lastError) lastError = ppErr;
+    if (!isUpstreamCoolingDown("pullpush")) {
+      try {
+        const ppParams = new URLSearchParams({
+          subreddit: safeSub,
+          size: String(safeLimit),
+          sort: "desc",
+        });
+        if (query.trim()) ppParams.set("q", query.trim());
+        const ppUrl = `https://api.pullpush.io/reddit/search/submission/?${ppParams.toString()}`;
+        const { data } = await fetchJson(ppUrl, { timeoutMs: 4500, ttlMs: CACHE_TTL_MS });
+        markUpstreamHealthy("pullpush");
+        const rows = Array.isArray(data?.data) ? data.data : [];
+        if (rows.length > 0) return rows;
+      } catch (ppErr) {
+        markUpstreamDown("pullpush");
+        if (!lastError) lastError = ppErr;
+      }
+    } else if (!lastError) {
+      lastError = new Error("PullPush archive API is temporarily unreachable");
     }
 
     if (lastError) throw lastError;
@@ -657,31 +709,47 @@ export function createBattlemapSourcesService({
   async function browseReddit({ query = "", subFilter = "battlemaps", mediaType = "all", page = 1, perPage = 24 } = {}) {
     const wantVideoMode = subFilter === "animated" || mediaType === "video";
     let rawPosts = [];
+    const subErrors = [];
 
     if (subFilter === "animated") {
-      // Aggregate video-friendly tabletop map subreddits sequentially (cached!)
-      for (const sub of ["dungeondraft", "AnimatedBattlemaps", "battlemaps"]) {
-        try {
-          const rows = await fetchRedditPostsFromSubreddit(sub, { query, limit: 40 });
+      // Aggregate video-friendly tabletop map subreddits in parallel (cached + fail-fast!)
+      const subs = ["dungeondraft", "AnimatedBattlemaps", "battlemaps"];
+      const settled = await Promise.allSettled(
+        subs.map(sub => fetchRedditPostsFromSubreddit(sub, { query, limit: 40 }).then(rows => ({ sub, rows }))),
+      );
+      for (const entry of settled) {
+        if (entry.status === "fulfilled") {
+          const { sub, rows } = entry.value;
           rawPosts.push(...rows.map(p => ({ ...p, subreddit: p.subreddit || sub })));
-        } catch { /* keep partial results from healthy subs */ }
+        } else {
+          subErrors.push(entry.reason);
+        }
       }
     } else if (!subFilter || subFilter === "all") {
       const subs = mediaType === "video"
         ? ["dungeondraft", "AnimatedBattlemaps", "battlemaps"]
         : ["battlemaps", "dndmaps", "FantasyMaps"];
-      for (const sub of subs) {
-        try {
-          const rows = await fetchRedditPostsFromSubreddit(sub, { query, limit: 35 });
+      const settled = await Promise.allSettled(
+        subs.map(sub => fetchRedditPostsFromSubreddit(sub, { query, limit: 35 }).then(rows => ({ sub, rows }))),
+      );
+      for (const entry of settled) {
+        if (entry.status === "fulfilled") {
+          const { sub, rows } = entry.value;
           rawPosts.push(...rows.map(p => ({ ...p, subreddit: p.subreddit || sub })));
-        } catch { /* keep partial results from healthy subs */ }
+        } else {
+          subErrors.push(entry.reason);
+        }
       }
     } else {
       const targetSub = REDDIT_ALLOWED_SUBS.has(subFilter) ? subFilter : "battlemaps";
-      rawPosts = await fetchRedditPostsFromSubreddit(targetSub, { query, limit: 40 });
+      try {
+        rawPosts = await fetchRedditPostsFromSubreddit(targetSub, { query, limit: 40 });
+      } catch (err) {
+        subErrors.push(err);
+      }
       // If user explicitly filtered to Video inside an image-heavy sub like r/battlemaps and got 0 videos,
       // supplement with cached r/dungeondraft video posts so Video discovery returns real animated maps!
-      if (mediaType === "video" && targetSub !== "dungeondraft") {
+      if (rawPosts.length > 0 && mediaType === "video" && targetSub !== "dungeondraft") {
         const hasAnyVid = rawPosts.some(p => extractRedditMedia(p)?.mediaType === "video");
         if (!hasAnyVid) {
           try {
@@ -690,6 +758,14 @@ export function createBattlemapSourcesService({
           } catch { /* ignore */ }
         }
       }
+    }
+
+    if (rawPosts.length === 0 && subErrors.length > 0) {
+      throw new Error(
+        "Reddit public archive APIs (Arctic Shift / PullPush) are currently unavailable. "
+        + "Try again later, browse Lemmy Battlemaps / Dyson Logos / Dice Grimorium, "
+        + "or configure Reddit OAuth credentials.",
+      );
     }
 
     const seenKeys = new Set();
@@ -724,6 +800,125 @@ export function createBattlemapSourcesService({
     const slice = items.slice(start, start + perPage);
     return {
       source: "reddit",
+      page: Math.max(1, page),
+      total: items.length,
+      hasMore: start + perPage < items.length,
+      items: slice,
+    };
+  }
+
+  // -------------------------------------------------------------------------
+  // 3b. Lemmy Battlemaps (Open Fediverse JSON API — zero OAuth required)
+  // -------------------------------------------------------------------------
+
+  const LEMMY_COMMUNITIES = [
+    "battlemaps@sh.itjust.works",
+    "battlemaps@lemmy.world",
+  ];
+
+  async function fetchLemmyCommunityPosts(communityName, { limit = 50 } = {}) {
+    const params = new URLSearchParams({
+      community_name: communityName,
+      sort: "New",
+      limit: String(Math.min(50, Math.max(10, Number(limit) || 50))),
+    });
+    const url = `https://lemmy.world/api/v3/post/list?${params.toString()}`;
+    const { data } = await fetchJson(url, { timeoutMs: 10_000, ttlMs: CACHE_TTL_MS });
+    return Array.isArray(data?.posts) ? data.posts : [];
+  }
+
+  function normalizeLemmyPost(entry, fallbackComm = "battlemaps@lemmy.world") {
+    const post = entry?.post;
+    if (!post || post.removed || post.deleted || post.nsfw) return null;
+    const title = decodeHtmlEntities(post.name || "").trim();
+    if (!title || /^\[mod\b/i.test(title)) return null;
+
+    const rawUrl = typeof post.url === "string" ? post.url.trim() : "";
+    if (!/^https?:\/\//i.test(rawUrl)) return null;
+    const isVideo = /\.(mp4|webm|mov)(\?|$)/i.test(rawUrl);
+    const isImage = /\.(png|jpe?g|webp)(\?|$)/i.test(rawUrl) || /\/pictrs\/image\//i.test(rawUrl);
+    if (!isImage && !isVideo) return null;
+
+    const rawThumb = typeof post.thumbnail_url === "string" && /^https?:\/\//i.test(post.thumbnail_url.trim())
+      ? post.thumbnail_url.trim()
+      : null;
+    const thumbUrl = rawThumb || (isImage ? rawUrl : null);
+    const commName = entry?.community?.name || "battlemaps";
+    const creatorName = entry?.creator?.name ? `@${entry.creator.name}` : commName;
+    const sourceUrl = typeof post.ap_id === "string" && /^https?:\/\//i.test(post.ap_id)
+      ? post.ap_id
+      : `https://lemmy.world/post/${encodeURIComponent(String(post.id || ""))}`;
+    const publishedAt = typeof post.published === "string" ? post.published : null;
+    const publishedMs = publishedAt ? Date.parse(publishedAt) || 0 : 0;
+
+    return {
+      externalKey: `lemmy:${post.id || Buffer.from(rawUrl).toString("base64url").slice(0, 16)}`,
+      source: "lemmy",
+      title: title.slice(0, 120),
+      thumbUrl,
+      downloadUrl: rawUrl,
+      mediaType: isVideo ? "video" : "image",
+      category: inferCategoryFromMeta({
+        title,
+        tags: ["lemmy", commName, isVideo ? "animated" : ""].filter(Boolean),
+        mediaType: isVideo ? "video" : "image",
+        source: "lemmy",
+      }),
+      tags: normalizeTags(["lemmy", fallbackComm, isVideo ? "animated" : ""]),
+      author: creatorName,
+      license: `${fallbackComm} · Creator Rights (Personal Play)`,
+      sourceUrl,
+      publishedAt,
+      publishedMs,
+    };
+  }
+
+  async function browseLemmy({ query = "", subFilter = "all", mediaType = "all", page = 1, perPage = 24 } = {}) {
+    if (mediaType === "video") {
+      return { source: "lemmy", page: Math.max(1, page), total: 0, hasMore: false, items: [] };
+    }
+    const targetComms = LEMMY_COMMUNITIES.includes(subFilter) ? [subFilter] : LEMMY_COMMUNITIES;
+    const settled = await Promise.allSettled(
+      targetComms.map(comm => fetchLemmyCommunityPosts(comm, { limit: 50 }).then(posts => ({ comm, posts }))),
+    );
+    const rawEntries = [];
+    const errors = [];
+    for (const entry of settled) {
+      if (entry.status === "fulfilled") {
+        for (const p of entry.value.posts) rawEntries.push({ entry: p, comm: entry.value.comm });
+      } else {
+        errors.push(entry.reason);
+      }
+    }
+    if (rawEntries.length === 0 && errors.length > 0) {
+      throw errors[0];
+    }
+
+    const seenUrls = new Set();
+    let items = [];
+    for (const { entry, comm } of rawEntries) {
+      const norm = normalizeLemmyPost(entry, comm);
+      if (!norm || seenUrls.has(norm.downloadUrl)) continue;
+      seenUrls.add(norm.downloadUrl);
+      items.push(norm);
+    }
+
+    const qTokens = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    if (qTokens.length) {
+      items = items.filter(it => {
+        const hay = `${it.title} ${it.author || ""} ${it.category} ${(it.tags || []).join(" ")}`.toLowerCase();
+        return qTokens.every(tok => hay.includes(tok));
+      });
+    }
+    if (mediaType === "image") {
+      items = items.filter(it => it.mediaType === "image");
+    }
+
+    items.sort((a, b) => (b.publishedMs || 0) - (a.publishedMs || 0));
+    const start = (Math.max(1, page) - 1) * perPage;
+    const slice = items.slice(start, start + perPage);
+    return {
+      source: "lemmy",
       page: Math.max(1, page),
       total: items.length,
       hasMore: start + perPage < items.length,
@@ -869,6 +1064,8 @@ export function createBattlemapSourcesService({
       } else {
         result = await browseDiceGrimorium({ query, subFilter: subFilter || "all", page, perPage });
       }
+    } else if (source === "lemmy") {
+      result = await browseLemmy({ query, subFilter: subFilter || "all", mediaType: cleanMediaType, page, perPage });
     } else if (source === "reddit") {
       result = await browseReddit({ query, subFilter: subFilter || "battlemaps", mediaType: cleanMediaType, page, perPage });
     } else {

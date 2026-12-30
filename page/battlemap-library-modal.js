@@ -1792,12 +1792,27 @@ export function createBattlemapLibraryModal({
       errBox.className = "bm-empty-state";
       const p = document.createElement("p");
       p.textContent = onlineError;
+      const errActions = document.createElement("div");
+      errActions.className = "bm-empty-actions";
       const retry = document.createElement("button");
       retry.type = "button";
       retry.className = "rd-btn rd-btn-ghost";
       retry.textContent = "Retry";
       retry.addEventListener("click", () => void fetchOnlineBrowse({ resetPage: false }));
-      errBox.append(p, retry);
+      errActions.append(retry);
+      if (onlineSourceId === "reddit" && onlineSources.some(s => s.id === "lemmy")) {
+        const switchLemmy = document.createElement("button");
+        switchLemmy.type = "button";
+        switchLemmy.className = "rd-btn rd-btn-primary";
+        switchLemmy.textContent = "Browse Lemmy Battlemaps";
+        switchLemmy.addEventListener("click", () => {
+          onlineSourceId = "lemmy";
+          onlineSubFilter = "all";
+          void fetchOnlineBrowse({ resetPage: true });
+        });
+        errActions.append(switchLemmy);
+      }
+      errBox.append(p, errActions);
       container.append(errBox);
     } else if (onlineLoading) {
       const loading = document.createElement("div");

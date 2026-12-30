@@ -321,6 +321,34 @@ test("online sources: Dyson Logos (battlemap-only filters), Dice Grimorium, Cust
           ],
         });
       }
+      if (url.includes("lemmy.world/api/v3/post/list")) {
+        return jsonResp({
+          posts: [
+            {
+              post: {
+                id: 9001,
+                name: "[Mod Topic] Community guidelines",
+                url: "https://lemmy.world/pictrs/image/mod-banner.png",
+                published: "2026-12-01T10:00:00Z",
+              },
+              creator: { name: "mod_user" },
+              community: { name: "battlemaps" },
+            },
+            {
+              post: {
+                id: 9002,
+                name: "Astral Sea Pool Battle Map [30x60]",
+                url: "https://sh.itjust.works/pictrs/image/astral-pool.jpeg",
+                thumbnail_url: "https://lemmy.world/pictrs/image/astral-pool-thumb.jpeg",
+                published: "2026-12-20T18:30:00Z",
+                ap_id: "https://sh.itjust.works/post/9002",
+              },
+              creator: { name: "cartographer_kai" },
+              community: { name: "battlemaps" },
+            },
+          ],
+        });
+      }
       if (url.includes("arctic-shift.photon-reddit.com/api/posts/search")) {
         return jsonResp({
           data: [
@@ -391,9 +419,14 @@ test("online sources: Dyson Logos (battlemap-only filters), Dice Grimorium, Cust
       allowPrivateUrls: true,
     });
 
-    // Only real battlemap sources (no texture providers!), now including Reddit Battlemaps
+    // Only real battlemap sources (no texture providers!), including Lemmy & Reddit Battlemaps
     const sourceList = await sources.listSources();
-    assert.deepEqual(sourceList.sources.map(s => s.id), ["dysonlogos", "dicegrimorium", "reddit"]);
+    assert.deepEqual(sourceList.sources.map(s => s.id), ["dysonlogos", "dicegrimorium", "lemmy", "reddit"]);
+    const lemmyRes = await sources.browse({ source: "lemmy", subFilter: "all" });
+    assert.equal(lemmyRes.items.length, 1, "Lemmy adapter must skip [Mod Topic] posts and return real battlemaps");
+    assert.equal(lemmyRes.items[0].title, "Astral Sea Pool Battle Map [30x60]");
+    assert.equal(lemmyRes.items[0].author, "@cartographer_kai");
+    assert.equal(lemmyRes.items[0].downloadUrl, "https://sh.itjust.works/pictrs/image/astral-pool.jpeg");
     const dysonSubIds = sourceList.sources[0].subFilters.map(sf => sf.id);
     assert.ok(!dysonSubIds.includes("scifi") && !dysonSubIds.includes("modern"), "Dyson Logos must not include non-map Sci-Fi/Modern blog categories");
     assert.ok(dysonSubIds.includes("dungeon") && dysonSubIds.includes("cavern") && dysonSubIds.includes("urban"));
@@ -464,6 +497,18 @@ test("online sources: Dyson Logos (battlemap-only filters), Dice Grimorium, Cust
     assert.equal(ghImgsOnly.items.length, 0);
     const ghVidsOnly = await sources.browse({ source: addedGh.catalog.id, mediaType: "video" });
     assert.equal(ghVidsOnly.items.length, 1);
+
+    // 4. Reddit outage fail-fast: when both Arctic Shift & PullPush fail across "all" subreddits,
+    // browse() throws an explicit outage error instead of silently returning items: []!
+    const failingSources = createBattlemapSourcesService({
+      fetchFn: async () => { throw new Error("Simulated archive outage"); },
+      allowPrivateUrls: true,
+      upstreamCooldownMs: 20_000,
+    });
+    await assert.rejects(
+      () => failingSources.browse({ source: "reddit", subFilter: "all" }),
+      /Reddit public archive APIs.*currently unavailable/i,
+    );
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
