@@ -2508,7 +2508,8 @@ export function createBattlemapLibraryModal({
 
   function buildRedditAuthPopupModal() {
     const wrap = document.createElement("div");
-    wrap.className = "bm-edit-backdrop";
+    wrap.id = "bm-reddit-auth-popup-overlay";
+    wrap.className = "bm-edit-modal-backdrop";
     wrap.addEventListener("click", (ev) => {
       if (ev.target === wrap && !redditAuthBusy) {
         closeRedditAuthPopup();
@@ -2712,23 +2713,6 @@ export function createBattlemapLibraryModal({
         appBtn.title = "Use Client ID + Client Secret (client_credentials) without opening Reddit login";
         appBtn.addEventListener("click", () => void connectRedditAppSecret());
         foot.append(appBtn);
-      }
-
-      if (onlineSources.some(s => s.id === "lemmy")) {
-        const lemmyBtn = document.createElement("button");
-        lemmyBtn.id = "bm-reddit-use-lemmy-btn";
-        lemmyBtn.type = "button";
-        lemmyBtn.className = "rd-btn rd-btn-ghost";
-        lemmyBtn.disabled = redditAuthBusy;
-        lemmyBtn.textContent = "Use Lemmy instead";
-        lemmyBtn.addEventListener("click", () => {
-          closeRedditAuthPopup();
-          onlineSourceId = "lemmy";
-          onlineSubFilter = "all";
-          onlineQuery = "";
-          void fetchOnlineBrowse({ resetPage: true });
-        });
-        foot.append(lemmyBtn);
       }
     }
 

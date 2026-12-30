@@ -2,7 +2,7 @@
 
 Add-on for **Wargames, Tabletop RPGs & Battlemaps** in [TableTop Beamer](https://github.com/McFredward/TableTop-Beamer).
 
-- **Version:** `1.0.5`
+- **Version:** `1.0.6`
 - **Includes:** Wargame / RPG tabletop mode, modular tools dock, Battlemap Library, Online Map Sources, local GPU AI Battlemap Animator & Inpainting workers, and Reusable Kits.
 
 ## Installation
