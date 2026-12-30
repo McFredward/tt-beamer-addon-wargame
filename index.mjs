@@ -79,6 +79,7 @@ export default defineAddon({
   version: "1.0.0",
   description: "Modular tabletop mode for wargames and RPG battlemaps with table calibration, Fog of War, WebGL2 FX brushes, terrain cutouts, rulers, and Battlemap Library.",
   category: "wargame",
+  previewImage: "/config/boards/assets/wargame-preview.svg",
   board: {
     id: "wargame",
     name: "Wargame / RPG",
@@ -143,6 +144,11 @@ export default defineAddon({
       {
         route: "/config/boards/assets/wargame-surface.svg",
         filePath: path.join(ASSETS_DIR, "wargame-surface.svg"),
+        allowedBaseDir: ASSETS_DIR,
+      },
+      {
+        route: "/config/boards/assets/wargame-preview.svg",
+        filePath: path.join(ASSETS_DIR, "wargame-preview.svg"),
         allowedBaseDir: ASSETS_DIR,
       },
     ]);
