@@ -858,6 +858,25 @@ print(json.dumps({
     return { ok: true, status: getStatus() };
   }
 
+  function removeAllWeights() {
+    try { cancelInstall(); } catch {}
+    try { cancelInpaintJob(); } catch {}
+    try { cancelAnimateJob(); } catch {}
+    stopWarmWorker({ graceful: false });
+    const removed = [];
+    for (const dir of [weightsDir, jobsDir]) {
+      try {
+        if (existsSync(dir)) {
+          rmSync(dir, { recursive: true, force: true });
+          removed.push(path.relative(rootDir, dir).replace(/\\/g, "/"));
+        }
+      } catch {
+        /* ignore locked/missing files */
+      }
+    }
+    return { ok: true, removed };
+  }
+
   function getInpaintJobStatus() {
     return { ...inpaintJob };
   }
@@ -1670,6 +1689,7 @@ print(json.dumps({
     startInstall,
     cancelInstall,
     removeModel,
+    removeAllWeights,
     getInpaintJobStatus,
     startInpaintJob,
     startGenerateJob,

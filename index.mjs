@@ -73,10 +73,13 @@ const serveStatic = createStaticAssetHandler({
   rootDir: PAGE_DIR,
 });
 
+let activeAiLocalModels = null;
+
 export default defineAddon({
   id: "wargame",
   name: "Wargame / RPG",
-  version: "1.0.2",
+  version: "1.0.3",
+  repository: "McFredward/tt-beamer-addon-wargame",
   description: "Modular tabletop mode for wargames and RPG battlemaps with table calibration, Fog of War, WebGL2 FX brushes, terrain cutouts, rulers, and Battlemap Library.",
   longDescription: "Transforms any dining or gaming table into a dynamic Tabletop RPG battlemap and miniature wargaming surface. Includes full-table calibration (rectangular, round, or oval tables), interactive Fog of War, WebGL2 FX brushes, 3D terrain cutouts, range & Line-of-Sight rulers, and optional local GPU AI battlemap tools.",
   highlights: [
@@ -191,6 +194,7 @@ export default defineAddon({
         ? path.resolve(process.env.TT_BEAMER_AI_MODELS_DIR)
         : path.join(rootDir, "config", "ai-models"),
     });
+    activeAiLocalModels = aiLocalModels;
 
     hostApi.registerLifecycleHooks?.({
       isBackgroundInstallActive: () => Boolean(aiLocalModels.isBusy?.() ?? aiLocalModels.getStatus()?.installing),
@@ -238,6 +242,16 @@ export default defineAddon({
       return { ok: true, snapshot: ctx.getSnapshot() };
     }
     return { ok: false, error: `Unknown Wargame add-on action '${action}'.` };
+  },
+
+  dispose() {
+    activeAiLocalModels = null;
+  },
+
+  onUninstall() {
+    // Delete downloaded local GPU model weights on uninstall while keeping
+    // user battlemaps, settings, and table alignment profiles intact.
+    activeAiLocalModels?.removeAllWeights?.();
   },
 
   async handleRequest(req, res) {
