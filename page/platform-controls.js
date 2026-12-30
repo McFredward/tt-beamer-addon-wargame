@@ -1260,8 +1260,9 @@ function syncCameraRowLiveCameraSwitch() {
       delete document.body.dataset.platformCameraMode;
     }
     if (liveCamSwitch) liveCamSwitch.hidden = true;
-    if (camEffectsSwitch) camEffectsSwitch.hidden = true;
-    if (camModelProgress) camModelProgress.hidden = true;
+    const hideCamFx = document.body?.dataset?.addonHideCameraFx === "1";
+    if (camEffectsSwitch) camEffectsSwitch.hidden = hideCamFx;
+    if (camModelProgress && hideCamFx) camModelProgress.hidden = true;
   } else if (dockMode) {
     if (document.body) document.body.dataset.platformCameraMode = "live-camera";
     if (camEffectsSwitch) camEffectsSwitch.hidden = true;
@@ -1307,7 +1308,7 @@ function syncBuiltinWargameBoardGuards() {
     expBtn.disabled = locked;
     expBtn.title = isAddon
       ? "Add-on boards are managed under Settings -> Add-ons."
-      : (isWargame ? "Built-in Wargame / RPG mode cannot be exported." : "");
+      : (isWargame ? "Wargame / RPG mode cannot be exported." : "");
   }
 }
 
@@ -6005,8 +6006,13 @@ if (typeof window !== "undefined") {
     const initialBoard = document.getElementById("board-select")?.value || undefined;
     void refreshSnapshot(initialBoard);
   };
-  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot);
-  else boot();
+  if (isOutputOrSsrPage()) {
+    // /ssr and /output/ renderers do not need dashboard UI controls or polling.
+  } else if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", boot);
+  } else {
+    boot();
+  }
 }
 
 export default api;

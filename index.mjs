@@ -76,7 +76,7 @@ const serveStatic = createStaticAssetHandler({
 export default defineAddon({
   id: "wargame",
   name: "Wargame / RPG",
-  version: "1.0.1",
+  version: "1.0.2",
   description: "Modular tabletop mode for wargames and RPG battlemaps with table calibration, Fog of War, WebGL2 FX brushes, terrain cutouts, rulers, and Battlemap Library.",
   longDescription: "Transforms any dining or gaming table into a dynamic Tabletop RPG battlemap and miniature wargaming surface. Includes full-table calibration (rectangular, round, or oval tables), interactive Fog of War, WebGL2 FX brushes, 3D terrain cutouts, range & Line-of-Sight rulers, and optional local GPU AI battlemap tools.",
   highlights: [
@@ -118,6 +118,7 @@ export default defineAddon({
     disableBuiltinRoomClick: true,
     hideWargameDock: false,
     hideXenoAiPanel: true,
+    cameraEffects: false,
     hideCameraEffectsSwitch: true,
     showPlatformFeatures: true,
     disabledSettingsTabs: ["rooms", "areas", "objects"],
@@ -133,6 +134,10 @@ export default defineAddon({
     "/extensions/wargame/runtime-platform-overlay.js",
     "/extensions/wargame/runtime-platform-hud.js",
     "/extensions/wargame/platform-controls.js",
+  ],
+  outputBootModules: [
+    "/extensions/wargame/runtime-platform-overlay.js",
+    "/extensions/wargame/runtime-platform-hud.js",
   ],
   dashboardModule: "/extensions/wargame/addon-client.js",
   settings: {
