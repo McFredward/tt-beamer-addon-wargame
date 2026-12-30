@@ -1,8 +1,7 @@
 # Wargame / RPG Add-on for TableTop Beamer
 
-Official SDK add-on for **Wargames, Tabletop RPGs & Battlemaps** in [TableTop Beamer](https://github.com/McFredward/TableTop-Beamer).
+Add-on for **Wargames, Tabletop RPGs & Battlemaps** in [TableTop Beamer](https://github.com/McFredward/TableTop-Beamer).
 
-- **Format:** SDK Add-on (`index.mjs`)
 - **Version:** `1.0.0`
 - **Includes:** Wargame / RPG tabletop mode, modular tools dock, Battlemap Library, Online Map Sources, local GPU AI Battlemap Animator & Inpainting workers, Kits, Roster Importer, and Solo AI Director.
 
