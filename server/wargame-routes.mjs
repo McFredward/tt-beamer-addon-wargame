@@ -5,8 +5,6 @@
 //   - Active Tabletop Battlemap selector (/api/platform/battlemap)
 //   - Reusable Tabletop Kits export/import (/api/platform/kits/{export,import})
 
-import path from "node:path";
-import { isLocalRequest } from "../../../src/server/addon-sdk.mjs";
 import {
   BATTLEMAP_SORT_OPTIONS,
   EXTERNAL_PORTAL_LINKS,
@@ -21,12 +19,6 @@ import {
   exportKitFromBoard,
   mergeKitIntoBoard,
 } from "./platform-kits.mjs";
-import {
-  buildOAuthCallbackHtml,
-  createRedditOAuthManager,
-} from "./reddit-oauth.mjs";
-
-const REDDIT_OAUTH_CALLBACK_PATH = "/api/platform/battlemaps/sources/reddit/oauth/callback";
 
 export function createWargameRouteHandler({
   platformService,
@@ -34,38 +26,15 @@ export function createWargameRouteHandler({
   getBoard,
   persistBoardFull = null,
   battlemapsDir = null,
-  dataDir = null,
   battlemapLibrary = null,
   battlemapSources = null,
-  redditAuth = null,
   aiLocalModels = null,
   readRawBody = null,
   parseJsonBody,
   sendJson,
 }) {
   const bmLibrary = battlemapLibrary || (battlemapsDir ? createBattlemapLibraryService({ battlemapsDir }) : null);
-  const redditOAuth = redditAuth || createRedditOAuthManager({
-    filePath: dataDir
-      ? path.join(dataDir, "reddit-oauth.json")
-      : (battlemapsDir ? path.join(path.dirname(battlemapsDir), "reddit-oauth.json") : null),
-  });
-  const bmSources = battlemapSources || (bmLibrary ? createBattlemapSourcesService({ libraryService: bmLibrary, redditAuth: redditOAuth }) : null);
-
-  function buildRedditRedirectUri(req) {
-    const rawHost = String(req.headers?.host || "localhost:4173").trim();
-    const host = /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i.test(rawHost)
-      ? rawHost
-      : `localhost:${(rawHost.split(":")[1] || "4173").replace(/[^\d]/g, "") || "4173"}`;
-    return `http://${host}${REDDIT_OAUTH_CALLBACK_PATH}`;
-  }
-
-  function requireLocal(req, res) {
-    if (!isLocalRequest(req)) {
-      sendJson(res, 403, { error: "Reddit sign-in and OAuth credentials can only be managed on the host PC (localhost)." });
-      return false;
-    }
-    return true;
-  }
+  const bmSources = battlemapSources || (bmLibrary ? createBattlemapSourcesService({ libraryService: bmLibrary }) : null);
 
   function requireSameOrigin(req, res) {
     const origin = req.headers.origin;
@@ -515,89 +484,6 @@ export function createWargameRouteHandler({
         }
       }
 
-      // GET /api/platform/battlemaps/sources/reddit/auth — masked Reddit OAuth status
-      if (routePath === "/api/platform/battlemaps/sources/reddit/auth" && req.method === "GET") {
-        const status = await redditOAuth.getPublicStatus({
-          redirectUri: buildRedditRedirectUri(req),
-          localClient: isLocalRequest(req),
-        });
-        sendJson(res, 200, { ok: true, auth: status });
-        return true;
-      }
-
-      // POST /api/platform/battlemaps/sources/reddit/auth/start — begin OAuth2 browser sign-in flow
-      if (routePath === "/api/platform/battlemaps/sources/reddit/auth/start" && req.method === "POST") {
-        if (!requireLocal(req, res) || !requireSameOrigin(req, res)) return true;
-        const body = await parseJsonBody(req, { maxBytes: 4096 }).catch(() => ({}));
-        const redirectUri = buildRedditRedirectUri(req);
-        try {
-          const started = await redditOAuth.startAuthFlow({
-            clientId: body.clientId || "",
-            clientSecret: body.clientSecret || "",
-            redirectUri,
-          });
-          sendJson(res, 200, started);
-        } catch (authErr) {
-          sendJson(res, authErr?.statusCode || 400, { ok: false, error: authErr?.message || "Could not start Reddit OAuth sign-in." });
-        }
-        return true;
-      }
-
-      // POST /api/platform/battlemaps/sources/reddit/auth/app — connect directly via app client_credentials
-      if (routePath === "/api/platform/battlemaps/sources/reddit/auth/app" && req.method === "POST") {
-        if (!requireLocal(req, res) || !requireSameOrigin(req, res)) return true;
-        const body = await parseJsonBody(req, { maxBytes: 4096 }).catch(() => ({}));
-        try {
-          const status = await redditOAuth.connectAppCredentials({
-            clientId: body.clientId || "",
-            clientSecret: body.clientSecret || "",
-          });
-          bmSources?.invalidateRedditCache?.();
-          sendJson(res, 200, {
-            ok: true,
-            auth: { ...status, redirectUri: buildRedditRedirectUri(req), localClient: true },
-          });
-        } catch (authErr) {
-          sendJson(res, authErr?.statusCode || 400, { ok: false, error: authErr?.message || "Reddit OAuth verification failed." });
-        }
-        return true;
-      }
-
-      // DELETE /api/platform/battlemaps/sources/reddit/auth — sign out & revoke Reddit OAuth tokens
-      if (routePath === "/api/platform/battlemaps/sources/reddit/auth" && req.method === "DELETE") {
-        if (!requireLocal(req, res) || !requireSameOrigin(req, res)) return true;
-        const body = await parseJsonBody(req, { maxBytes: 2048 }).catch(() => ({}));
-        const status = await redditOAuth.disconnect({ clearClientApp: body.clearClientApp === true });
-        bmSources?.invalidateRedditCache?.();
-        sendJson(res, 200, {
-          ok: true,
-          auth: { ...status, redirectUri: buildRedditRedirectUri(req), localClient: true },
-        });
-        return true;
-      }
-
-      // GET /api/platform/battlemaps/sources/reddit/oauth/callback — OAuth2 redirect landing page
-      if (routePath === REDDIT_OAUTH_CALLBACK_PATH && req.method === "GET") {
-        if (!isLocalRequest(req)) {
-          res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
-          res.end("Reddit OAuth callback is only accepted on localhost.");
-          return true;
-        }
-        const outcome = await redditOAuth.handleOAuthCallback({
-          code: searchParams.get("code") || "",
-          state: searchParams.get("state") || "",
-          error: searchParams.get("error") || "",
-        });
-        if (outcome.ok) bmSources?.invalidateRedditCache?.();
-        const html = buildOAuthCallbackHtml(outcome);
-        res.writeHead(outcome.ok ? 200 : (outcome.statusCode || 400), {
-          "Content-Type": "text/html; charset=utf-8",
-          "Cache-Control": "no-store",
-        });
-        res.end(html);
-        return true;
-      }
-
       // GET /api/platform/battlemaps/sources — list built-in & custom online map sources + external portals
       if (routePath === "/api/platform/battlemaps/sources" && req.method === "GET") {
         if (!bmSources) {
@@ -608,11 +494,6 @@ export function createWargameRouteHandler({
         sendJson(res, 200, {
           ok: true,
           ...info,
-          redditAuth: {
-            ...(info.redditAuth || {}),
-            redirectUri: buildRedditRedirectUri(req),
-            localClient: isLocalRequest(req),
-          },
         });
         return true;
       }
@@ -632,7 +513,6 @@ export function createWargameRouteHandler({
         } catch (browseErr) {
           sendJson(res, browseErr?.statusCode || 502, {
             error: browseErr?.message || "Could not fetch online battlemap source.",
-            ...(browseErr?.authRequired ? { authRequired: true } : {}),
           });
         }
         return true;

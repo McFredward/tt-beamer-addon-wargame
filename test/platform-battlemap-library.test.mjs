@@ -349,60 +349,6 @@ test("online sources: Dyson Logos (battlemap-only filters), Dice Grimorium, Cust
           ],
         });
       }
-      if (url.includes("arctic-shift.photon-reddit.com/api/posts/search")) {
-        return jsonResp({
-          data: [
-            {
-              id: "rd_img_1",
-              subreddit: "battlemaps",
-              title: "Sunken Temple [32x24]",
-              author: "mapmaker_alex",
-              url: "https://i.redd.it/sunken_temple_01.png",
-              permalink: "/r/battlemaps/comments/rd_img_1/sunken_temple/",
-              created_utc: 1765000300,
-              preview: { images: [{ resolutions: [{ width: 640, url: "https://preview.redd.it/sunken_thumb.png?width=640&amp;s=abc" }] }] },
-            },
-            {
-              id: "rd_gal_2",
-              subreddit: "battlemaps",
-              title: "Nordic Village Gallery",
-              author: "nordic_maps",
-              url: "https://www.reddit.com/gallery/rd_gal_2",
-              is_gallery: true,
-              gallery_data: { items: [{ media_id: "gal123" }] },
-              media_metadata: {
-                gal123: {
-                  status: "valid",
-                  m: "image/jpeg",
-                  p: [{ x: 640, u: "https://preview.redd.it/gal123.jpg?width=640&amp;s=xyz" }],
-                },
-              },
-              permalink: "/r/battlemaps/comments/rd_gal_2/nordic_village/",
-              created_utc: 1765000200,
-            },
-            {
-              id: "rd_vid_3",
-              subreddit: "dungeondraft",
-              title: "Animated River Crossing",
-              author: "motion_dm",
-              is_video: true,
-              media: {
-                reddit_video: {
-                  fallback_url: "https://v.redd.it/rivervid01/CMAF_1080.mp4?source=fallback",
-                },
-              },
-              thumbnail: "https://external-preview.redd.it/river_thumb.jpg",
-              permalink: "/r/dungeondraft/comments/rd_vid_3/animated_river/",
-              created_utc: 1765000400,
-            },
-          ],
-        });
-      }
-      if (url.includes("v.redd.it/") && url.includes(".mp4")) {
-        // Minimal valid MP4 ftyp header bytes
-        const fakeMp4 = Buffer.from([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x6d, 0x70, 0x34, 0x32, 0, 0, 0, 0, 0x69, 0x73, 0x6f, 0x6d, 0x6d, 0x70, 0x34, 0x32]);
-        return binResp(fakeMp4, "video/mp4");
-      }
       if (url.endsWith("SnowyRiverPublic.zip")) return binResp(diceZip, "application/zip");
       return binResp(samplePng, "image/png");
     };
@@ -419,9 +365,9 @@ test("online sources: Dyson Logos (battlemap-only filters), Dice Grimorium, Cust
       allowPrivateUrls: true,
     });
 
-    // Only real battlemap sources (no texture providers!), including Lemmy & Reddit Battlemaps
+    // Only working open battlemap sources (no texture providers, no broken Reddit API!), including Lemmy Battlemaps
     const sourceList = await sources.listSources();
-    assert.deepEqual(sourceList.sources.map(s => s.id), ["dysonlogos", "dicegrimorium", "lemmy", "reddit"]);
+    assert.deepEqual(sourceList.sources.map(s => s.id), ["dysonlogos", "dicegrimorium", "lemmy"]);
     const lemmyRes = await sources.browse({ source: "lemmy", subFilter: "all" });
     assert.equal(lemmyRes.items.length, 1, "Lemmy adapter must skip [Mod Topic] posts and return real battlemaps");
     assert.equal(lemmyRes.items[0].title, "Astral Sea Pool Battle Map [30x60]");
@@ -435,20 +381,9 @@ test("online sources: Dyson Logos (battlemap-only filters), Dice Grimorium, Cust
     const dysonVideos = await sources.browse({ source: "dysonlogos", mediaType: "video" });
     assert.equal(dysonVideos.items.length, 0);
 
-    // Reddit adapter parses direct images, galleries (i.redd.it), and v.redd.it MP4 videos + mediaType filtering!
-    const rdAll = await sources.browse({ source: "reddit", subFilter: "battlemaps", mediaType: "all" });
-    assert.equal(rdAll.items.length, 3);
-    const rdImgs = await sources.browse({ source: "reddit", subFilter: "battlemaps", mediaType: "image" });
-    assert.equal(rdImgs.items.length, 2);
-    assert.ok(rdImgs.items.some(i => i.downloadUrl === "https://i.redd.it/gal123.jpg"), "Reddit gallery must resolve to durable i.redd.it URL");
-    const rdVids = await sources.browse({ source: "reddit", subFilter: "animated", mediaType: "video" });
-    assert.equal(rdVids.items.length, 1);
-    assert.equal(rdVids.items[0].mediaType, "video");
-    assert.equal(rdVids.items[0].author, "u/motion_dm");
-    const dlRdVid = await sources.downloadToLibrary(rdVids.items[0]);
-    assert.equal(dlRdVid.item.mediaType, "video");
-    assert.equal(dlRdVid.item.author, "u/motion_dm");
-    assert.ok(dlRdVid.item.name.endsWith(".mp4"));
+    // Reddit is currently exposed via external browser portals rather than a live API source
+    assert.ok(sourceList.portals.some(p => p.id === "reddit-battlemaps" && p.url === "https://www.reddit.com/r/battlemaps/"));
+    await assert.rejects(() => sources.browse({ source: "reddit" }), /Unknown online source 'reddit'/);
 
     assert.equal(decodeHtmlEntities("Tomb &#8211; Level&nbsp;1"), "Tomb – Level 1");
 
@@ -497,18 +432,6 @@ test("online sources: Dyson Logos (battlemap-only filters), Dice Grimorium, Cust
     assert.equal(ghImgsOnly.items.length, 0);
     const ghVidsOnly = await sources.browse({ source: addedGh.catalog.id, mediaType: "video" });
     assert.equal(ghVidsOnly.items.length, 1);
-
-    // 4. Reddit outage fail-fast: when both Arctic Shift & PullPush fail across "all" subreddits,
-    // browse() throws an explicit outage error instead of silently returning items: []!
-    const failingSources = createBattlemapSourcesService({
-      fetchFn: async () => { throw new Error("Simulated archive outage"); },
-      allowPrivateUrls: true,
-      upstreamCooldownMs: 20_000,
-    });
-    await assert.rejects(
-      () => failingSources.browse({ source: "reddit", subFilter: "all" }),
-      /Reddit public archive APIs.*currently unavailable/i,
-    );
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -875,29 +798,31 @@ test("E2E Server + Headless Chromium: Prominent Dock Battlemap Card, Tile Librar
       const subLabels = Array.from(document.querySelectorAll(".bm-sub-chip")).map(b => b.textContent);
       const mediaBtns = Array.from(document.querySelectorAll("#bm-online-media-filter .bm-seg-btn")).map(b => b.textContent);
       const portals = Array.from(document.querySelectorAll(".bm-portal-card")).map(a => a.textContent);
+      const redditShortcutHref = document.getElementById("bm-source-shortcut-reddit")?.getAttribute("href") || "";
       const hasUrlBtn = Boolean(document.getElementById("bm-toggle-url-import"));
       const hasCatalogBtn = Boolean(document.getElementById("bm-toggle-add-catalog"));
-      return { sourceIds, subLabels, mediaBtns, portalCount: portals.length, hasUrlBtn, hasCatalogBtn };
+      return { sourceIds, subLabels, mediaBtns, portalCount: portals.length, redditShortcutHref, hasUrlBtn, hasCatalogBtn };
     });
-    assert.deepEqual(onlineCheck.sourceIds, ["dysonlogos", "dicegrimorium", "reddit"]);
+    assert.deepEqual(onlineCheck.sourceIds, ["dysonlogos", "dicegrimorium", "lemmy"]);
+    assert.equal(onlineCheck.redditShortcutHref, "https://www.reddit.com/r/battlemaps/");
     assert.deepEqual(onlineCheck.mediaBtns, ["All", "Images", "Video"]);
     assert.ok(!onlineCheck.subLabels.includes("Sci-Fi") && !onlineCheck.subLabels.includes("Modern"));
     assert.equal(onlineCheck.portalCount, 4);
     assert.equal(onlineCheck.hasUrlBtn, true);
     assert.equal(onlineCheck.hasCatalogBtn, true);
 
-    // Filter Discover Online to Video on Dyson Logos -> shows clean empty state with switch-to-Reddit-Videos CTA + removable active filter pill!
+    // Filter Discover Online to Video on Dyson Logos -> shows clean empty state with r/animatedbattlemaps browser shortcut + removable active filter pill!
     await page.click('#bm-online-media-filter button[data-online-media-type="video"]');
     await wait(250);
     const videoFilterCheck = await page.evaluate(() => ({
       activeVideoBtn: document.querySelector('#bm-online-media-filter button[data-online-media-type="video"]')?.classList.contains("is-active"),
-      hasRedditSwitchCta: document.body.textContent.includes("Browse Reddit Animated Videos"),
+      animatedShortcutHref: document.getElementById("bm-empty-reddit-animated-link")?.getAttribute("href") || "",
       hasRemovableMediaPill: Boolean(document.querySelector('#bm-online-active-filters button[data-remove-filter="mediaType"]')),
       hasConfusingAmpProject: document.getElementById("battlemap-library-modal")?.textContent?.includes("& Project") || false,
     }));
     assert.deepEqual(videoFilterCheck, {
       activeVideoBtn: true,
-      hasRedditSwitchCta: true,
+      animatedShortcutHref: "https://www.reddit.com/r/animatedbattlemaps/",
       hasRemovableMediaPill: true,
       hasConfusingAmpProject: false,
     });
