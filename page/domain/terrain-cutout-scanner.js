@@ -361,18 +361,28 @@ function fitSpatialIlluminationField(refSmall, curSmall, insideMask) {
   return { cR, cG, cB };
 }
 
-// Structured-light 3D cue extractor from (darkFrame, checkerFrame) pair (optional opt-in mode).
-// Uses local tile brightness/contrast normalization so projector corner vignetting never causes
-// checkerboard false positives on empty table areas.
+// DLP-rainbow-immune & sensor-clip-safe structured-light 3D cue extractor from (darkFrame, patternFrame).
+// Uses peak channel lift `max(0, patRGB - darkRGB)` + smoothed per-row bright/dark baselines so
+// single-chip DLP rolling-shutter color bands and bright overhead lamp hotspots NEVER trigger false
+// occlusions, while 3D height parallax, dark matte surfaces, and mirror/chrome cylinder warps light up cleanly.
 function computeActivePattern3dCue(darkSmall, patternSmall, patternSpec = {}, insideMask = null) {
   const w = darkSmall.width;
   const h = darkSmall.height;
   const mode = patternSpec?.mode || "checker";
-  const cols = Math.max(4, Math.min(32, Number(patternSpec?.cols) || 16));
-  const rows = Math.max(4, Math.min(24, Number(patternSpec?.rows) || 10));
+  const cols = Math.max(4, Math.min(32, Number(patternSpec?.cols) || 24));
+  const rows = Math.max(4, Math.min(24, Number(patternSpec?.rows) || 14));
   const total = w * h;
-  const deltaLum = new Float32Array(total);
+  const peakDelta = new Float32Array(total);
+  const darkMaxArr = new Uint8Array(total);
+  const patMaxArr = new Uint8Array(total);
   const expectedState = new Int8Array(total); // 1 = bright cell interior, -1 = dark cell interior
+  const cellIdArr = new Int32Array(total);
+  cellIdArr.fill(-1);
+
+  const rowBright = Array.from({ length: h }, () => []);
+  const rowDark = Array.from({ length: h }, () => []);
+  const allBright = [];
+  const allDark = [];
 
   for (let y = 0; y < h; y++) {
     const v = (y + 0.5) / h;
@@ -383,14 +393,24 @@ function computeActivePattern3dCue(darkSmall, patternSmall, patternSpec = {}, in
       const idx = y * w + x;
       if (insideMask && !insideMask[idx]) continue;
       const off = idx * 4;
-      const yDark = 0.299 * darkSmall.rgba[off] + 0.587 * darkSmall.rgba[off + 1] + 0.114 * darkSmall.rgba[off + 2];
-      const yPat = 0.299 * patternSmall.rgba[off] + 0.587 * patternSmall.rgba[off + 1] + 0.114 * patternSmall.rgba[off + 2];
-      deltaLum[idx] = yPat - yDark;
+      const dR = darkSmall.rgba[off];
+      const dG = darkSmall.rgba[off + 1];
+      const dB = darkSmall.rgba[off + 2];
+      const pR = patternSmall.rgba[off];
+      const pG = patternSmall.rgba[off + 1];
+      const pB = patternSmall.rgba[off + 2];
+      const pd = Math.max(0, pR - dR, pG - dG, pB - dB);
+      peakDelta[idx] = pd;
+      darkMaxArr[idx] = Math.max(dR, dG, dB);
+      patMaxArr[idx] = Math.max(pR, pG, pB);
 
       if (mode === "bright") {
         expectedState[idx] = 1;
+        cellIdArr[idx] = 0;
+        if ((x & 1) === 0) { rowBright[y].push(pd); allBright.push(pd); }
         continue;
       }
+      if (x < 3 || x >= w - 3 || y < 3 || y >= h - 3) continue;
       const u = (x + 0.5) / w;
       const fx = u * cols;
       const rx = fx - Math.floor(fx);
@@ -398,37 +418,17 @@ function computeActivePattern3dCue(darkSmall, patternSmall, patternSpec = {}, in
       const margin = mode === "stripes"
         ? Math.min(rx, 1 - rx)
         : Math.min(rx, 1 - rx, ry, 1 - ry);
-      if (margin < 0.15) continue;
+      if (margin < 0.16) continue;
       const isBright = mode === "stripes" ? (cellC % 2 === 0) : ((cellR + cellC) % 2 === 0);
       expectedState[idx] = isBright ? 1 : -1;
-    }
-  }
-
-  // Fit smooth bilinear left/right & top/bottom bright/dark projector response so corner vignetting
-  // never triggers false occlusions, while large central 3D objects never collapse local contrast.
-  const qBright = [[], [], [], []]; // [TL, TR, BL, BR]
-  const qDark = [[], [], [], []];
-  const allBright = [];
-  const allDark = [];
-  const halfW = w * 0.5;
-  const halfH = h * 0.5;
-
-  for (let y = 0; y < h; y++) {
-    const qy = y < halfH ? 0 : 2;
-    for (let x = 0; x < w; x++) {
-      const idx = y * w + x;
-      const st = expectedState[idx];
-      if (!st) continue;
-      const qi = qy + (x < halfW ? 0 : 1);
-      if (st === 1) {
-        if ((x & 1) === 0 && (y & 1) === 0) {
-          qBright[qi].push(deltaLum[idx]);
-          allBright.push(deltaLum[idx]);
-        }
-      } else if (st === -1) {
-        if ((x & 1) === 0 && (y & 1) === 0) {
-          qDark[qi].push(deltaLum[idx]);
-          allDark.push(deltaLum[idx]);
+      cellIdArr[idx] = cellR * cols + cellC;
+      if ((x & 1) === 0) {
+        if (isBright) {
+          rowBright[y].push(pd);
+          if ((y & 1) === 0) allBright.push(pd);
+        } else {
+          rowDark[y].push(pd);
+          if ((y & 1) === 0) allDark.push(pd);
         }
       }
     }
@@ -436,40 +436,81 @@ function computeActivePattern3dCue(darkSmall, patternSmall, patternSpec = {}, in
 
   const pct = (arr, p, fb = 0) => {
     if (!arr.length) return fb;
-    arr.sort((a, b) => a - b);
-    return arr[Math.min(arr.length - 1, Math.floor(arr.length * p))];
+    const s = arr.slice().sort((a, b) => a - b);
+    return s[Math.min(s.length - 1, Math.floor(s.length * p))];
   };
   const medBright = pct(allBright, 0.5, 0);
   const medDark = pct(allDark, 0.5, 0);
   const contrast = medBright - medDark;
   if (contrast < 18) {
-    return { valid: false, contrast, phaseShiftMask: null, occludedBrightMask: null };
+    return { valid: false, contrast, phaseShiftMask: null, occludedBrightMask: null, nearViolationMask: null };
   }
-  const qb = qBright.map(a => pct(a, 0.55, medBright));
-  const qd = qDark.map(a => pct(a, 0.45, medDark));
+
+  // Per-row robust baseline (smoothed ±4 rows) removes DLP horizontal color-wheel bands cleanly
+  const rawRB = new Float32Array(h);
+  const rawRD = new Float32Array(h);
+  for (let y = 0; y < h; y++) {
+    rawRB[y] = rowBright[y].length >= 16 ? pct(rowBright[y], 0.55, medBright) : medBright;
+    rawRD[y] = rowDark[y].length >= 16 ? pct(rowDark[y], 0.45, medDark) : medDark;
+  }
+  const rB = new Float32Array(h);
+  const rD = new Float32Array(h);
+  for (let y = 0; y < h; y++) {
+    let sb = 0, sd = 0, cnt = 0;
+    for (let dy = -4; dy <= 4; dy++) {
+      const yy = y + dy;
+      if (yy >= 0 && yy < h) { sb += rawRB[yy]; sd += rawRD[yy]; cnt++; }
+    }
+    rB[y] = sb / Math.max(1, cnt);
+    rD[y] = sd / Math.max(1, cnt);
+  }
 
   const phaseShiftMask = new Uint8Array(total);
   const occludedBrightMask = new Uint8Array(total);
   for (let y = 0; y < h; y++) {
-    const ty = Math.max(0, Math.min(1, ((y + 0.5) / h - 0.25) / 0.5));
+    const lb = rB[y];
+    const ld = rD[y];
+    const lc = Math.max(18, lb - ld);
+    const darkLiftCut = ld + Math.max(18, lc * 0.38);
     for (let x = 0; x < w; x++) {
       const idx = y * w + x;
       const st = expectedState[idx];
       if (!st) continue;
-      const tx = Math.max(0, Math.min(1, ((x + 0.5) / w - 0.25) / 0.5));
-      const lb = (qb[0] * (1 - tx) + qb[1] * tx) * (1 - ty) + (qb[2] * (1 - tx) + qb[3] * tx) * ty;
-      const ld = (qd[0] * (1 - tx) + qd[1] * tx) * (1 - ty) + (qd[2] * (1 - tx) + qd[3] * tx) * ty;
-      const lc = Math.max(14, lb - ld);
-      const darkLiftCut = ld + Math.max(14, lc * 0.48);
-      const brightDropCut = ld + lc * 0.24;
-      if (st === -1 && deltaLum[idx] >= darkLiftCut) {
-        phaseShiftMask[idx] = 1;
-      } else if (st === 1 && deltaLum[idx] <= brightDropCut && lb - deltaLum[idx] >= 16) {
-        occludedBrightMask[idx] = 1;
+      const pd = peakDelta[idx];
+      if (st === -1) {
+        if (pd >= darkLiftCut) phaseShiftMask[idx] = 1;
+      } else if (st === 1) {
+        // Sensor-clipping guard: if the bright checker cell saturated the camera near 255,
+        // the flat table definitely received full projector light (never mark as occluded!).
+        if (patMaxArr[idx] >= 238) continue;
+        const availHeadroom = Math.max(18, Math.min(lb, 248 - darkMaxArr[idx]));
+        const dropCut = ld + Math.max(10, (availHeadroom - ld) * 0.38);
+        if (pd <= dropCut && (availHeadroom - pd) >= 20) {
+          occludedBrightMask[idx] = 1;
+        }
       }
     }
   }
-  return { valid: true, contrast, phaseShiftMask, occludedBrightMask };
+
+  const cleanPhase = morphRect(morphRect(phaseShiftMask, w, h, 1, false), w, h, 1, true);
+  const cleanOcc = morphRect(morphRect(occludedBrightMask, w, h, 1, false), w, h, 1, true);
+  const anyViol = new Uint8Array(total);
+  for (let i = 0; i < total; i++) {
+    if (cleanPhase[i] || cleanOcc[i]) anyViol[i] = 1;
+  }
+  const cellPx = Math.max(8, Math.min(w / cols, h / rows));
+  // Keep tight 2px dilation for shadow-veto so 3D object edges stay razor-sharp (never leaking blocky checker squares into cast shadows!)
+  const nearViolationMask = morphRect(anyViol, w, h, 2, true);
+
+  return {
+    valid: true,
+    contrast,
+    cellPx,
+    cellIdArr,
+    phaseShiftMask: cleanPhase,
+    occludedBrightMask: cleanOcc,
+    nearViolationMask,
+  };
 }
 
 function buildForegroundDiffMask(refSmall, curSmall, {
@@ -596,6 +637,15 @@ function buildForegroundDiffMask(refSmall, curSmall, {
     }
   }
 
+  // Optional structured-light 3D cue computed UP FRONT so verified 3D checkerboard distortion
+  // immediately vetoes false cast-shadow suppression on shiny/dark 3D barrels & controller grips,
+  // while leaving flat cast room shadows (where the projected checkerboard stays 100% undistorted) suppressed!
+  const patternCue = (patternSmall && patternSmall.width === w && patternSmall.height === h)
+    ? computeActivePattern3dCue(curSmall, patternSmall, patternSpec, insideMask)
+    : null;
+  const activePatternUsed = Boolean(patternCue?.valid);
+  const nearCheckerViol = activePatternUsed ? patternCue.nearViolationMask : null;
+
   // Locate pre-existing high-contrast reference seams/lines (table panel joints, table borders)
   const nearRefSeam = new Uint8Array(total);
   for (let y = 2; y < h - 2; y++) {
@@ -685,8 +735,11 @@ function buildForegroundDiffMask(refSmall, curSmall, {
 
       // Physics-based smooth cast-shadow suppression:
       // Rejects neutral shadows AND deep dual-light shadows (warm ceiling lamp blocked -> lit by cool skylight,
-      // including slight blue ambient scatter kB <= 1.26) while keeping real neutral/warm 3D walls & crisp edges!
-      if (suppressShadows && dl < -4 && lRef > 34) {
+      // including slight blue ambient scatter kB <= 1.26) while NEVER suppressing:
+      //   - Pixels with verified 3D structured-light distortion (`nearCheckerViol[idx]`),
+      //   - Warm/metallic chromatic barrels (e.g. chrome reflecting warm room, kR > kB with ratioSpread >= 0.075),
+      //   - Crisp physical edges (`addedTexture >= 9 || curGrad >= 11`).
+      if (suppressShadows && dl < -4 && lRef > 34 && !(nearCheckerViol && nearCheckerViol[idx])) {
         const lRatio = lCur / Math.max(1, lRef);
         const kR = cr / Math.max(12, rr);
         const kG = cg / Math.max(12, rg);
@@ -694,9 +747,10 @@ function buildForegroundDiffMask(refSmall, curSmall, {
         const ratioSpread = Math.max(kR, kG, kB) - Math.min(kR, kG, kB);
         const allDimmed = kR < 0.99 && kG < 0.99 && kB < 0.99;
         const isCoolSkylightShadow = kR <= kG + 0.04 && kG <= kB + 0.06 && kR < 0.95 && kG < 0.97 && kB <= 1.26 && ratioSpread < 0.52;
-        const isWarmLampShadow = kB <= kG + 0.04 && kG <= kR + 0.05 && allDimmed && ratioSpread < 0.13;
-        const isNeutralShadow = allDimmed && ratioSpread < 0.16;
-        if (lRatio >= preset.shadowRatioMin && lRatio <= 0.98 && addedTexture < 9 && curGrad[idx] < 11
+        const isWarmLampShadow = kB <= kG + 0.03 && kG <= kR + 0.04 && allDimmed && lRatio >= 0.50 && ratioSpread < 0.075;
+        const isNeutralShadow = allDimmed && ratioSpread < 0.065;
+        if (lRatio >= preset.shadowRatioMin && lRatio <= 0.98
+          && addedTexture < 9 && curGrad[idx] < 11
           && (isNeutralShadow || isCoolSkylightShadow || isWarmLampShadow)) {
           d *= 0.12;
         }
@@ -721,10 +775,21 @@ function buildForegroundDiffMask(refSmall, curSmall, {
   // 3. Hysteresis core-to-boundary segmentation (high-confidence seeds grow strictly to crisp object support)
   const coreRaw = new Uint8Array(total);
   const suppRaw = new Uint8Array(total);
+  const patSupportFloor = Math.max(15, supportCut * 0.92);
+  const patCoreFloor = Math.max(20, coreCut * 0.90);
   for (let i = 0; i < total; i++) {
     if (!insideMask[i]) continue;
     if (diffs[i] >= coreCut) coreRaw[i] = 1;
     if (diffs[i] >= supportCut) suppRaw[i] = 1;
+    // Structured-light + dark-frame co-corroboration: pixels with BOTH 3D checkerboard violation AND
+    // strong dark-frame difference (chrome barrels, silver controller grips, dark walls) are promoted
+    // into core/support while caustics & faint penumbra outside objects stay 0!
+    if (nearCheckerViol && nearCheckerViol[i] && rawDiffsNoShadow[i] >= patSupportFloor) {
+      suppRaw[i] = 1;
+      if (rawDiffsNoShadow[i] >= patCoreFloor) {
+        coreRaw[i] = 1;
+      }
+    }
   }
   const coreClean = morphRect(morphRect(coreRaw, w, h, 1, false), w, h, 1, true);
   const hyst = new Uint8Array(total);
@@ -747,79 +812,128 @@ function buildForegroundDiffMask(refSmall, curSmall, {
     if (y + 1 < h && suppRaw[i + w] && !hyst[i + w]) { hyst[i + w] = 1; q[qt++] = i + w; }
   }
 
-  // 4. Optional structured-light fusion (only when caller explicitly passes patternFrame)
-  let activePatternUsed = false;
-  if (patternSmall && patternSmall.width === w && patternSmall.height === h) {
-    const cue = computeActivePattern3dCue(curSmall, patternSmall, patternSpec, insideMask);
-    if (cue.valid) {
-      activePatternUsed = true;
-      const cleanPhase = cue.phaseShiftMask ? morphRect(morphRect(cue.phaseShiftMask, w, h, 1, false), w, h, 1, true) : null;
-      const cleanOcc = cue.occludedBrightMask ? morphRect(morphRect(cue.occludedBrightMask, w, h, 1, false), w, h, 1, true) : null;
-      const cols = Math.max(4, Math.min(32, Number(patternSpec?.cols) || 16));
-      const rows = Math.max(4, Math.min(24, Number(patternSpec?.rows) || 10));
-      const cellPx = Math.max(8, Math.min(w / cols, h / rows));
-      const bridgeR = Math.max(3, Math.min(10, Math.round(cellPx * 0.38)));
-      const nearPhase = cleanPhase ? morphRect(cleanPhase, w, h, Math.min(14, Math.round(cellPx * 0.68)), true) : null;
-      const cueMask = new Uint8Array(total);
-      for (let i = 0; i < total; i++) {
-        if (!insideMask[i]) continue;
-        if (cleanPhase?.[i]) {
-          cueMask[i] = 1;
-        } else if (cleanOcc?.[i] && nearPhase?.[i]) {
-          cueMask[i] = 1;
+  // 4. Standalone pure white-on-white 3D structured-light recovery (e.g. unpainted white terrain on white table).
+  // Requires a multi-cell phase-shifted cluster (>= 2 distinct checker cells) so isolated 1-cell mirror caustic
+  // glints on bare table outside chrome cylinders NEVER spawn false cutouts!
+  const phaseConfirmedMask = activePatternUsed ? new Uint8Array(total) : null;
+  if (activePatternUsed) {
+    const { phaseShiftMask: cleanPhase, occludedBrightMask: cleanOcc, cellPx, cellIdArr } = patternCue;
+    const bridgeR = Math.max(3, Math.min(10, Math.round(cellPx * 0.40)));
+    const nearPhase = morphRect(cleanPhase, w, h, Math.min(14, Math.round(cellPx * 0.72)), true);
+    const cueMask = new Uint8Array(total);
+    for (let i = 0; i < total; i++) {
+      if (!insideMask[i]) continue;
+      if (cleanPhase[i]) {
+        cueMask[i] = 1;
+      } else if (cleanOcc[i] && nearPhase[i]) {
+        cueMask[i] = 1;
+      }
+    }
+    const bridgedCue = morphRect(morphRect(cueMask, w, h, bridgeR, true), w, h, bridgeR, false);
+    const cueComps = extractConnectedComponents(bridgedCue, w, h);
+    for (const cc of cueComps) {
+      const cells = new Set();
+      let phasePx = 0;
+      for (let k = 0; k < cc.pixels.length; k++) {
+        const p = cc.pixels[k];
+        if (cleanPhase[p]) {
+          phasePx++;
+          if (cellIdArr[p] >= 0) cells.add(cellIdArr[p]);
         }
       }
-      const bridgedCue = morphRect(morphRect(cueMask, w, h, bridgeR, true), w, h, bridgeR, false);
-      for (let i = 0; i < total; i++) {
-        if (insideMask[i] && bridgedCue[i]) hyst[i] = 1;
+      // Accept as standalone white-on-white 3D structure ONLY if phase shift spans >= 2 distinct checker cells
+      // AND the cluster is predominantly white-on-white (not already covered by a crisp dark-frame object,
+      // which prevents coarse checker squares from bloating razor-sharp dark-frame contours!).
+      let darkOverlap = 0;
+      for (let k = 0; k < cc.pixels.length; k++) {
+        if (hyst[cc.pixels[k]]) darkOverlap++;
+      }
+      if (cells.size >= 2 && phasePx >= Math.max(12, Math.round(cellPx * 0.8)) && (darkOverlap / Math.max(1, cc.area)) < 0.20) {
+        for (let k = 0; k < cc.pixels.length; k++) {
+          const p = cc.pixels[k];
+          if (insideMask[p]) {
+            hyst[p] = 1;
+            phaseConfirmedMask[p] = 1;
+          }
+        }
       }
     }
   }
 
-  // 5. Seam-bridging for real objects straddling a pre-existing dark table seam (bridges strictly
-  //    continuous nearRefSeam gaps up to 6px wide when flanked on opposite sides by foreground)
-  const bridged = new Uint8Array(hyst);
-  for (let y = 6; y < h - 6; y++) {
-    for (let x = 6; x < w - 6; x++) {
-      const idx = y * w + x;
-      if (hyst[idx] || !nearRefSeam[idx] || !insideMask[idx]) continue;
-      let hitL = false, hitR = false, hitU = false, hitD = false;
-      for (let k = 1; k <= 6; k++) {
-        if (hyst[idx - k]) { hitL = true; break; }
-        if (!nearRefSeam[idx - k]) break;
-      }
-      if (hitL) {
-        for (let k = 1; k <= 6; k++) {
-          if (hyst[idx + k]) { hitR = true; break; }
-          if (!nearRefSeam[idx + k]) break;
+  // Helper: bridge strictly across a pre-existing table seam (`nearRefSeam`, up to 10px wide) ONLY when
+  // genuine non-seam pixels (`!nearRefSeam`) flank BOTH opposite sides of the seam (never bridging along a seam!).
+  const bridgeAcrossRefSeam = (srcMask, diagPad = 0) => {
+    const out = new Uint8Array(srcMask);
+    for (let y = 10; y < h - 10; y++) {
+      for (let x = 10; x < w - 10; x++) {
+        const idx = y * w + x;
+        if (srcMask[idx] || !nearRefSeam[idx] || !insideMask[idx]) continue;
+        let hitL = false, hitR = false, hitU = false, hitD = false;
+        for (let k = 1; k <= 10; k++) {
+          const p = idx - k;
+          if (!nearRefSeam[p]) {
+            for (let dy = -diagPad; dy <= diagPad; dy++) {
+              if (srcMask[(y + dy) * w + (x - k)] && !nearRefSeam[(y + dy) * w + (x - k)]) { hitL = true; break; }
+            }
+            break;
+          }
         }
-      }
-      if (hitL && hitR) { bridged[idx] = 1; continue; }
-      for (let k = 1; k <= 6; k++) {
-        if (hyst[idx - k * w]) { hitU = true; break; }
-        if (!nearRefSeam[idx - k * w]) break;
-      }
-      if (hitU) {
-        for (let k = 1; k <= 6; k++) {
-          if (hyst[idx + k * w]) { hitD = true; break; }
-          if (!nearRefSeam[idx + k * w]) break;
+        if (hitL) {
+          for (let k = 1; k <= 10; k++) {
+            const p = idx + k;
+            if (!nearRefSeam[p]) {
+              for (let dy = -diagPad; dy <= diagPad; dy++) {
+                if (srcMask[(y + dy) * w + (x + k)] && !nearRefSeam[(y + dy) * w + (x + k)]) { hitR = true; break; }
+              }
+              break;
+            }
+          }
         }
+        if (hitL && hitR) { out[idx] = 1; continue; }
+        for (let k = 1; k <= 10; k++) {
+          const p = idx - k * w;
+          if (!nearRefSeam[p]) {
+            for (let dx = -diagPad; dx <= diagPad; dx++) {
+              if (srcMask[(y - k) * w + (x + dx)] && !nearRefSeam[(y - k) * w + (x + dx)]) { hitU = true; break; }
+            }
+            break;
+          }
+        }
+        if (hitU) {
+          for (let k = 1; k <= 10; k++) {
+            const p = idx + k * w;
+            if (!nearRefSeam[p]) {
+              for (let dx = -diagPad; dx <= diagPad; dx++) {
+                if (srcMask[(y + k) * w + (x + dx)] && !nearRefSeam[(y + k) * w + (x + dx)]) { hitD = true; break; }
+              }
+              break;
+            }
+          }
+        }
+        if (hitU && hitD) out[idx] = 1;
       }
-      if (hitU && hitD) bridged[idx] = 1;
     }
-  }
+    return out;
+  };
 
-  // 6. Enclosed flat-top / smooth-wall restoration:
-  // Use crisp perimeter edges alongside `bridged` to close loops around smooth reflective/flat
-  // 3D surfaces (brushed metal cylinders, flat plastic roofs), then fill ONLY enclosed pixels that
-  // genuinely differ from the empty table (rawDiffsNoShadow >= supportCut). Open courtyards stay OPEN!
+  // 5. Seam-bridging for real objects straddling a pre-existing dark table seam
+  let bridged = bridgeAcrossRefSeam(hyst, 0);
+
+  // 6. Enclosed flat-top / smooth-wall & glossy-highlight restoration:
+  // Use crisp perimeter edges alongside `bridged` (bridging diagonally across pre-existing table seams
+  // and closing 2px micro-gaps along specular rims) to enclose smooth reflective/curved 3D surfaces
+  // (chrome cylinder barrels, glossy controller grips, flat plastic roofs), then fill enclosed
+  // pockets that touch a real core object! Open courtyards (>= ~0.8% area) remain 100% OPEN.
   const wallEdgeMask = new Uint8Array(total);
   for (let i = 0; i < total; i++) {
-    if (bridged[i] || (insideMask[i] && addedEdgeArr[i] >= 10.5 && rawDiffsNoShadow[i] >= supportCut * 0.85)) {
+    // Any crisp added physical edge (>= 8.5) forms a valid enclosure barrier even when a glossy white
+    // or chrome rim pixel momentarily crosses over refRGB! Standalone edges never emit cutouts by themselves.
+    if (bridged[i] || (insideMask[i] && addedEdgeArr[i] >= 8.5)) {
       wallEdgeMask[i] = 1;
     }
   }
-  const edgeClosed = morphRect(morphRect(wallEdgeMask, w, h, 1, true), w, h, 1, false);
+  const wallEdgeBridged = bridgeAcrossRefSeam(wallEdgeMask, 2);
+  const edgeClosed = morphRect(morphRect(wallEdgeBridged, w, h, 2, true), w, h, 2, false);
   const ext = new Uint8Array(total);
   qh = 0;
   qt = 0;
@@ -843,46 +957,72 @@ function buildForegroundDiffMask(refSmall, curSmall, {
     if (y > 0 && !edgeClosed[i - w] && !ext[i - w]) { ext[i - w] = 1; q[qt++] = i - w; }
     if (y + 1 < h && !edgeClosed[i + w] && !ext[i + w]) { ext[i + w] = 1; q[qt++] = i + w; }
   }
-  // Fill ONLY enclosed interior pockets that both genuinely differ from the empty table AND touch
-  // an already-seeded `bridged` object (so smooth cylinder barrels & flat roofs fill cleanly, while
-  // standalone shadow rectangles with zero core pixels can never spawn false cutouts!).
-  const enclosedCand = new Uint8Array(total);
+  // Inspect each enclosed pocket (!wallEdgeBridged && !ext):
+  // Using `!wallEdgeBridged` (instead of `!edgeClosed`) ensures narrow 2-4px interior pockets
+  // sealed by `morphClose(2)` (glossy controller grips, touchpads, chrome cylinder walls) are
+  // properly discovered and filled, while non-enclosed outer whiskers (`wallEdgeBridged === 1`) are ignored!
+  const enclosedRaw = new Uint8Array(total);
   for (let i = 0; i < total; i++) {
-    if (insideMask[i] && !edgeClosed[i] && !ext[i] && rawDiffsNoShadow[i] >= supportCut) {
-      enclosedCand[i] = 1;
+    if (insideMask[i] && !wallEdgeBridged[i] && !ext[i]) enclosedRaw[i] = 1;
+  }
+  const enclosedComps = extractConnectedComponents(enclosedRaw, w, h);
+  const maxSpecularPocketPx = Math.max(24, Math.round(total * 0.0022));
+  const enclosedDiffFloor = Math.max(10, supportCut * 0.72);
+  const filledFromEnclosed = new Uint8Array(total);
+  for (const ec of enclosedComps) {
+    let touchesCore = false;
+    let diffHits = 0;
+    for (let k = 0; k < ec.pixels.length; k++) {
+      const p = ec.pixels[k];
+      if (rawDiffsNoShadow[p] >= enclosedDiffFloor) diffHits++;
+      if (!touchesCore) {
+        const x = p % w;
+        const y = (p - x) / w;
+        if ((x > 0 && bridged[p - 1]) || (x + 1 < w && bridged[p + 1])
+          || (y > 0 && bridged[p - w]) || (y + 1 < h && bridged[p + w])
+          || (x > 2 && bridged[p - 3]) || (x + 3 < w && bridged[p + 3])
+          || (y > 2 && bridged[p - 3 * w]) || (y + 3 < h && bridged[p + 3 * w])) {
+          touchesCore = true;
+        }
+      }
+    }
+    if (!touchesCore) continue;
+    const isSmallSpecularPocket = ec.area <= maxSpecularPocketPx;
+    const isSolidDiffSurface = (diffHits / Math.max(1, ec.area)) >= 0.40;
+    if (isSmallSpecularPocket || isSolidDiffSurface) {
+      for (let k = 0; k < ec.pixels.length; k++) {
+        bridged[ec.pixels[k]] = 1;
+        filledFromEnclosed[ec.pixels[k]] = 1;
+      }
+    } else if (diffHits > 0) {
+      for (let k = 0; k < ec.pixels.length; k++) {
+        const p = ec.pixels[k];
+        if (rawDiffsNoShadow[p] >= enclosedDiffFloor) {
+          bridged[p] = 1;
+          filledFromEnclosed[p] = 1;
+        }
+      }
     }
   }
-  const fillVis = new Uint8Array(total);
-  qh = 0;
-  qt = 0;
+  // Include ONLY crisp rim pixels (`wallEdgeBridged`) directly bounding a filled enclosed surface
+  // (never grabbing stray outer shadow-penumbra whiskers!)
   for (let i = 0; i < total; i++) {
-    if (!enclosedCand[i]) continue;
+    if (!wallEdgeBridged[i] || bridged[i]) continue;
     const x = i % w;
     const y = (i - x) / w;
-    const touchesCore = (x > 0 && bridged[i - 1]) || (x + 1 < w && bridged[i + 1])
-      || (y > 0 && bridged[i - w]) || (y + 1 < h && bridged[i + w])
-      || (x > 1 && bridged[i - 2]) || (x + 2 < w && bridged[i + 2])
-      || (y > 1 && bridged[i - 2 * w]) || (y + 2 < h && bridged[i + 2 * w]);
-    if (touchesCore) {
-      fillVis[i] = 1;
+    if ((x > 0 && filledFromEnclosed[i - 1]) || (x + 1 < w && filledFromEnclosed[i + 1])
+      || (y > 0 && filledFromEnclosed[i - w]) || (y + 1 < h && filledFromEnclosed[i + w])) {
       bridged[i] = 1;
-      q[qt++] = i;
     }
   }
-  while (qh < qt) {
-    const i = q[qh++];
-    const x = i % w;
-    const y = (i - x) / w;
-    if (x > 0 && enclosedCand[i - 1] && !fillVis[i - 1]) { fillVis[i - 1] = 1; bridged[i - 1] = 1; q[qt++] = i - 1; }
-    if (x + 1 < w && enclosedCand[i + 1] && !fillVis[i + 1]) { fillVis[i + 1] = 1; bridged[i + 1] = 1; q[qt++] = i + 1; }
-    if (y > 0 && enclosedCand[i - w] && !fillVis[i - w]) { fillVis[i - w] = 1; bridged[i - w] = 1; q[qt++] = i - w; }
-    if (y + 1 < h && enclosedCand[i + w] && !fillVis[i + w]) { fillVis[i + w] = 1; bridged[i + w] = 1; q[qt++] = i + w; }
-  }
+
+  // Final seam-bridge after Step 6 closes any remaining 1-2px table-seam slits inside filled objects!
+  bridged = bridgeAcrossRefSeam(bridged, 1);
 
   // Tight morphology: Open(1) removes stray spikes, Close(1) fills 1px pinholes without bloating masks
   let clean = morphRect(morphRect(bridged, w, h, 1, false), w, h, 1, true);
   clean = morphRect(morphRect(clean, w, h, 1, true), w, h, 1, false);
-  return { mask: clean, nearRefSeam, addedEdgeArr, preset, threshold: coreCut, activePatternUsed, gainR, gainG, gainB };
+  return { mask: clean, nearRefSeam, addedEdgeArr, phaseConfirmedMask, preset, threshold: coreCut, activePatternUsed, gainR, gainG, gainB };
 }
 
 function extractConnectedComponents(mask, w, h) {
@@ -1076,6 +1216,7 @@ export function scan3dTerrainCutoutsFromFrames(emptyFrame, currentFrame, {
     mask: rawMask,
     nearRefSeam,
     addedEdgeArr,
+    phaseConfirmedMask,
     preset,
     threshold: usedThreshold,
     activePatternUsed,
@@ -1108,8 +1249,8 @@ export function scan3dTerrainCutoutsFromFrames(emptyFrame, currentFrame, {
     const areaIn2 = comp.area * pxAreaIn2;
     if (Math.max(spanWIn, spanHIn) < minSpanIn || areaIn2 < minAreaIn2) continue;
 
-    // Reject narrow 1-5px table-seam / border registration slivers lying strictly along a pre-existing ref seam
-    if (Math.min(bboxW, bboxH) <= 5) {
+    // Reject narrow 1-8px table-seam / border registration slivers lying strictly along a pre-existing ref seam
+    if (Math.min(bboxW, bboxH) <= 8) {
       let seamHits = 0;
       for (let k = 0; k < comp.pixels.length; k++) {
         if (nearRefSeam[comp.pixels[k]]) seamHits++;
@@ -1117,11 +1258,20 @@ export function scan3dTerrainCutoutsFromFrames(emptyFrame, currentFrame, {
       if ((seamHits / Math.max(1, comp.area)) > 0.65) continue;
     }
 
-    // Physical Occlusion Boundary Verification (when not using structured-light white-on-white mode):
+    // Physical Occlusion Boundary Verification (always runs unless the component is a confirmed
+    // multi-cell structured-light white-on-white 3D object):
     // Real physical 3D objects ALWAYS exhibit a crisp added step-edge around their perimeter;
     // soft cast shadows and smooth lighting residuals on empty table have near-zero boundary edge
     // and are strictly rejected at EVERY sensitivity (Low, Balanced, AND High)!
-    if (!activePatternUsed && addedEdgeArr) {
+    let hasPhaseConfirmation = false;
+    if (phaseConfirmedMask) {
+      let phHits = 0;
+      for (let k = 0; k < comp.pixels.length; k++) {
+        if (phaseConfirmedMask[comp.pixels[k]]) phHits++;
+      }
+      hasPhaseConfirmation = (phHits / Math.max(1, comp.area)) >= 0.25;
+    }
+    if (!hasPhaseConfirmation && addedEdgeArr) {
       const bEdges = [];
       let strongEdges = 0;
       for (let k = 0; k < comp.pixels.length; k++) {

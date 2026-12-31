@@ -313,3 +313,89 @@ test("rejects deep smooth cast shadows and ambient blue-scatter patches on empty
     assert.equal(res.regions.length, 0, `Empty table with deep cast shadows must detect 0 cutouts on '${sens}' sensitivity, got ${res.regions.length}`);
   }
 });
+
+test("detects full warm-chrome cylinder barrel + glossy seam-straddling grip while rejecting cast shadow & DLP-banded hotspots", () => {
+  const w = 360;
+  const h = 200;
+  const empty = makeFrame(w, h, [104, 112, 124]);
+  const cur = makeFrame(w, h, [104, 112, 124]);
+
+  // Bright overhead lamp hotspot on left side (sensor-clips at 255 under bright checker!)
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < 110; x++) {
+      const f = Math.max(0, 1 - x / 110);
+      const off = (y * w + x) * 4;
+      empty.rgba[off] = cur.rgba[off] = Math.round(104 + 115 * f);
+      empty.rgba[off + 1] = cur.rgba[off + 1] = Math.round(112 + 110 * f);
+      empty.rgba[off + 2] = cur.rgba[off + 2] = Math.round(124 + 95 * f);
+    }
+  }
+
+  // Vertical table seam at x = 150
+  fillRect(empty, 149, 0, 151, h, [42, 46, 52]);
+  fillRect(cur, 149, 0, 151, h, [42, 46, 52]);
+
+  // 1. Tall warm-chrome cylinder at x=230..270, y=30..135:
+  //    dark top lid (y=30..55), smooth warm-metallic barrel (y=55..135, kR > kB!), crisp dark base rim
+  fillRect(cur, 230, 30, 270, 56, [34, 38, 40]);
+  fillRect(cur, 230, 56, 270, 134, [78, 80, 72]); // warm chrome: k=(0.75, 0.71, 0.58)
+  fillRect(cur, 230, 132, 270, 136, [34, 38, 42]);
+  // Cool blue cast shadow extending right of the cylinder (x=271..348, y=58..126)
+  for (let y = 58; y < 126; y++) {
+    for (let x = 271; x < 348; x++) {
+      const s = Math.max(0, 1 - Math.abs(y - 92) / 34) * Math.max(0, 1 - (x - 271) / 77);
+      const off = (y * w + x) * 4;
+      cur.rgba[off] = Math.round(104 * (1 - 0.30 * s));
+      cur.rgba[off + 1] = Math.round(112 * (1 - 0.21 * s));
+      cur.rgba[off + 2] = Math.round(124 * (1 - 0.04 * s));
+    }
+  }
+
+  // 2. Two-tone glossy controller grip straddling the vertical table seam at x=130..178, y=68..122:
+  //    crisp dark outer rim + black body on right + smooth cool-grey enclosed handle crossing seam
+  fillRect(cur, 158, 68, 178, 122, [22, 26, 28]); // black body right of seam
+  fillRect(cur, 130, 68, 158, 122, [56, 66, 78]); // smooth cool-silver handle across seam
+  fillRect(cur, 130, 68, 134, 122, [30, 34, 38]); // crisp left rim
+  fillRect(cur, 130, 68, 158, 72, [30, 34, 38]);  // crisp top rim
+  fillRect(cur, 130, 118, 158, 122, [30, 34, 38]); // crisp bottom rim
+
+  // 3. Synthetic DLP-rainbow-banded 24x14 checkerboard frame (yellow/cyan horizontal bands + clipped hotspot)
+  const checker = { width: w, height: h, rgba: new Uint8ClampedArray(cur.rgba) };
+  const cols = 24;
+  const rows = 14;
+  for (let y = 0; y < h; y++) {
+    const cellR = Math.floor((y / h) * rows);
+    // Alternate yellow (R+G high, B low) & cyan (G+B high, R low) DLP rolling-shutter bands!
+    const isYellowBand = ((y >> 5) % 2) === 0;
+    for (let x = 0; x < w; x++) {
+      const cellC = Math.floor((x / w) * cols);
+      const isBright = ((cellR + cellC) % 2) === 0;
+      const off = (y * w + x) * 4;
+      const onCylinder = x >= 230 && x < 270 && y >= 30 && y < 136;
+      const onController = x >= 130 && x < 178 && y >= 68 && y < 122;
+      const shiftedBright = onCylinder ? (((cellR + Math.floor(((x + 7) / w) * cols)) % 2) === 0) : isBright;
+      const lift = (onController ? (isBright ? 18 : 0) : (shiftedBright ? 115 : 0));
+      checker.rgba[off] = Math.min(255, cur.rgba[off] + Math.round(lift * (isYellowBand ? 1.0 : 0.35)));
+      checker.rgba[off + 1] = Math.min(255, cur.rgba[off + 1] + lift);
+      checker.rgba[off + 2] = Math.min(255, cur.rgba[off + 2] + Math.round(lift * (isYellowBand ? 0.35 : 1.0)));
+    }
+  }
+
+  for (const sens of ["low", "balanced", "high"]) {
+    const res = scan3dTerrainCutoutsFromFrames(empty, cur, {
+      physicalSize: { width: 59.2, height: 31.9, unit: "in" },
+      patternFrame: checker,
+      patternSpec: { mode: "checker", cols, rows },
+      paddingMm: 0,
+      sensitivity: sens,
+    });
+    assert.equal(res.meta.activePatternUsed, true);
+    assert.equal(res.regions.length, 2, `Expected exact 2 objects (cylinder + controller) on '${sens}', got ${res.regions.length}`);
+    const cyl = res.regions.find(r => r.boundsNorm[0] > 0.55);
+    const ctrl = res.regions.find(r => r.boundsNorm[0] < 0.5);
+    assert.ok(cyl && ctrl, `Both cylinder and controller must be detected on '${sens}'`);
+    assert.equal(pointInPoly([250 / w, 105 / h], cyl.outer), true, `Lower chrome barrel must be masked on '${sens}'`);
+    assert.equal(pointInPoly([310 / w, 92 / h], cyl.outer), false, `Cast shadow right of cylinder must NOT be masked on '${sens}'`);
+    assert.equal(pointInPoly([142 / w, 95 / h], ctrl.outer), true, `Lower-left glossy grip across seam must be masked on '${sens}'`);
+  }
+});

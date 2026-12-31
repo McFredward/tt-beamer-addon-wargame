@@ -202,7 +202,7 @@ export async function runOneShot3dTerrainScan(boardId, {
   snapshot = null,
   sensitivity = "balanced",
   paddingMm = 0,
-  useStructuredLight = false,
+  useStructuredLight = true,
   onProgress = () => {},
 } = {}) {
   if (!boardId) throw new Error("No active board selected.");
@@ -248,9 +248,9 @@ export async function runOneShot3dTerrainScan(boardId, {
 
     if (useStructuredLight && Number(darkRes?.outputClients) > 0 && calMap?.available) {
       onProgress("Scanning 3D height cue (structured light)…");
-      patternSpec = { mode: "checker", cols: 16, rows: 10 };
-      const chkRes = await setProjectorScanPattern(boardId, "checker", { cols: 16, rows: 10 });
-      await sleep(280);
+      patternSpec = { mode: "checker", cols: 24, rows: 14 };
+      const chkRes = await setProjectorScanPattern(boardId, "checker", { cols: 24, rows: 14 });
+      await sleep(320);
       checkerFrame = await fetchRectifiedLiveFrame(boardId, calMap, {
         afterSeq: (Number(chkRes?.frameSequence) || 0) + 1,
         outWidth: emptyFrame.width,
