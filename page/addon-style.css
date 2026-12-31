@@ -2663,11 +2663,10 @@ body.platform-fullmap-stage-active #dashboard-live-camera-canvas {
 }
 
 /* =========================================================================
-   One-Shot 3D Terrain Cutout Scan Card
+   Cutout Tool: Equal Manual Mask & 3D Scan Sub-Cards
    ========================================================================= */
 
-.platform-cutout-scan-card {
-  margin-top: 8px;
+.platform-cutout-subcard {
   padding: 10px;
   border-radius: var(--rd-r-sm, 8px);
   border: 1px solid var(--c-border-str);
@@ -2677,12 +2676,45 @@ body.platform-fullmap-stage-active #dashboard-live-camera-canvas {
   gap: 8px;
 }
 
-.platform-cutout-scan-head {
+.platform-cutout-subcard + .platform-cutout-subcard {
+  margin-top: 8px;
+}
+
+.platform-cutout-subcard-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
   font-size: 12.5px;
+}
+
+.platform-cutout-mode-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.platform-cutout-mode-grid .rd-btn {
+  width: 100%;
+  justify-content: center;
+  padding-inline: 6px;
+}
+
+.platform-cutout-clear-mini {
+  padding: 3px 8px !important;
+  min-height: 24px !important;
+  font-size: 11px !important;
+}
+
+.platform-cutout-scan-card.is-camera-disabled {
+  opacity: 0.45;
+  filter: saturate(0.35);
+  cursor: not-allowed;
+}
+
+.platform-cutout-scan-card.is-camera-disabled button,
+.platform-cutout-scan-card.is-camera-disabled input {
+  pointer-events: none;
 }
 
 .platform-cutout-scan-primary {

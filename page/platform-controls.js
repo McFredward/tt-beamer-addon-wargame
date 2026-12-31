@@ -4008,39 +4008,23 @@ function renderDashboardPanel({ force = false } = {}) {
         if (!emptyTableRefInfo.loaded || emptyTableRefInfo.boardId !== activeBoardId) {
           void refreshEmptyTableRefInfo(activeBoardId);
         }
-        const shapeRow = document.createElement("div");
-        shapeRow.id = "platform-cutout-shape-chips";
-        shapeRow.className = "platform-compact-chips";
-        const sLbl = document.createElement("span");
-        sLbl.className = "platform-field-hint";
-        sLbl.textContent = "Mask tool:";
-        shapeRow.append(sLbl);
-        for (const [sId, sLblText] of [["rect", "Rectangle"], ["brush", "Brush"], ["erase", "Erase"]]) {
-          const b = document.createElement("button");
-          b.type = "button";
-          b.dataset.cutoutShape = sId;
-          b.className = selectedCutoutShape === sId ? "rd-btn rd-btn-primary" : "rd-btn rd-btn-ghost";
-          b.textContent = sLblText;
-          b.setAttribute("aria-pressed", selectedCutoutShape === sId ? "true" : "false");
-          b.addEventListener("click", () => {
-            selectedCutoutShape = sId;
-            window.TT_BEAMER_PLATFORM_OVERLAY?.setPreviewEraserCursor?.(null);
-            setStatus(sId === "brush"
-              ? `Cutout Brush (${selectedCutoutBrushSizeIn}") — paint over physical terrain to mask black.`
-              : (sId === "erase"
-                ? `Cutout Eraser (${selectedCutoutBrushSizeIn}") — carve light back into scanned or painted cutouts.`
-                : "Cutout Rectangle — drag over a physical building to mask it completely black."));
-            renderDashboardPanel();
-          });
-          shapeRow.append(b);
-        }
+        // Card 1: Manual Mask (equal peer card to 3D Scan!)
+        const visibleCutoutCount = (snapshot?.stamps ?? []).filter(s => s.kind === "cutout" && !isCutoutHoleStamp(s) && !isCutoutEraseStamp(s)).length;
+        const manualCard = document.createElement("div");
+        manualCard.id = "platform-cutout-manual-card";
+        manualCard.className = "platform-cutout-subcard";
+
+        const manualHead = document.createElement("div");
+        manualHead.className = "platform-cutout-subcard-head";
+        const manualTitle = document.createElement("strong");
+        manualTitle.textContent = "Manual mask";
+
         const clearCutoutBtn = document.createElement("button");
         clearCutoutBtn.id = "platform-cutout-clear-btn";
         clearCutoutBtn.type = "button";
-        clearCutoutBtn.className = "rd-btn rd-btn-ghost";
-        clearCutoutBtn.textContent = "Clear cutouts";
-        const hasCutouts = (snapshot?.stamps ?? []).some(s => s.kind === "cutout" && !isCutoutHoleStamp(s) && !isCutoutEraseStamp(s));
-        clearCutoutBtn.disabled = !hasCutouts;
+        clearCutoutBtn.className = "rd-btn rd-btn-ghost platform-cutout-clear-mini";
+        clearCutoutBtn.textContent = visibleCutoutCount > 0 ? `Clear (${visibleCutoutCount})` : "Clear";
+        clearCutoutBtn.disabled = visibleCutoutCount === 0;
         clearCutoutBtn.title = "Remove all physical cutouts (Ctrl+Z to undo)";
         clearCutoutBtn.addEventListener("click", async () => {
           const toRemove = structuredClone((snapshot?.stamps ?? []).filter(s => s.kind === "cutout"));
@@ -4060,8 +4044,32 @@ function renderDashboardPanel({ force = false } = {}) {
             await refreshSnapshot(boardId);
           });
         });
-        shapeRow.append(clearCutoutBtn);
-        optBox.append(shapeRow);
+        manualHead.append(manualTitle, clearCutoutBtn);
+
+        const shapeRow = document.createElement("div");
+        shapeRow.id = "platform-cutout-shape-chips";
+        shapeRow.className = "platform-cutout-mode-grid";
+        for (const [sId, sLblText] of [["rect", "Rectangle"], ["brush", "Brush"], ["erase", "Erase"]]) {
+          const b = document.createElement("button");
+          b.type = "button";
+          b.dataset.cutoutShape = sId;
+          b.className = selectedCutoutShape === sId ? "rd-btn rd-btn-primary" : "rd-btn rd-btn-ghost";
+          b.textContent = sLblText;
+          b.setAttribute("aria-pressed", selectedCutoutShape === sId ? "true" : "false");
+          b.addEventListener("click", () => {
+            selectedCutoutShape = sId;
+            window.TT_BEAMER_PLATFORM_OVERLAY?.setPreviewEraserCursor?.(null);
+            setStatus(sId === "brush"
+              ? `Cutout Brush (${selectedCutoutBrushSizeIn}") — paint over physical terrain to mask black.`
+              : (sId === "erase"
+                ? `Cutout Eraser (${selectedCutoutBrushSizeIn}") — carve light back into scanned or painted cutouts.`
+                : "Cutout Rectangle — drag over a physical building to mask it completely black."));
+            renderDashboardPanel();
+          });
+          shapeRow.append(b);
+        }
+
+        manualCard.append(manualHead, shapeRow);
 
         if (selectedCutoutShape === "brush" || selectedCutoutShape === "erase") {
           const sizeRow = document.createElement("div");
@@ -4095,31 +4103,38 @@ function renderDashboardPanel({ force = false } = {}) {
             });
             quickRow.append(b);
           }
-          optBox.append(sizeRow, quickRow);
+          manualCard.append(sizeRow, quickRow);
         } else {
           const hint = document.createElement("span");
           hint.className = "platform-field-hint";
-          hint.textContent = "Drag corner-to-corner over physical buildings — projected completely black on /output/.";
-          optBox.append(hint);
+          hint.textContent = "Drag corner-to-corner over physical buildings — projected black on /output/.";
+          manualCard.append(hint);
         }
+        optBox.append(manualCard);
 
-        // Clean One-Shot 3D Scan Sub-Card
+        // Card 2: One-Shot 3D Scan (equal peer card; dimmed with hover explanation when camera is inactive!)
         const camReady = hasConnectedCamera();
         const hasCalFallback = Boolean(emptyTableRefInfo.fallbackCalibrationSrc || snapshot?.config?.surface?.snapshotSrc);
         const hasAnyRef = Boolean(emptyTableRefInfo.hasSavedRef || hasCalFallback);
 
         const scanCard = document.createElement("div");
         scanCard.id = "platform-cutout-scan-card";
-        scanCard.className = "platform-cutout-scan-card";
+        scanCard.className = camReady
+          ? "platform-cutout-subcard platform-cutout-scan-card"
+          : "platform-cutout-subcard platform-cutout-scan-card is-camera-disabled";
+        if (!camReady) {
+          scanCard.title = CAMERA_REQUIRED_TOOLTIP;
+          scanCard.setAttribute("aria-disabled", "true");
+        }
 
         const scanHead = document.createElement("div");
-        scanHead.className = "platform-cutout-scan-head";
+        scanHead.className = "platform-cutout-subcard-head";
         const scanTitle = document.createElement("strong");
         scanTitle.textContent = "3D Scan";
         const refBadge = document.createElement("span");
         refBadge.className = (camReady && hasAnyRef) ? "platform-drawer-badge is-on" : "platform-drawer-badge";
         refBadge.textContent = !camReady
-          ? "Camera off"
+          ? "Camera inactive"
           : (emptyTableRefInfo.hasSavedRef
             ? "Empty table ready"
             : (hasCalFallback ? "Ready (calibration)" : "Empty table needed"));
@@ -4140,7 +4155,7 @@ function renderDashboardPanel({ force = false } = {}) {
         scanNowBtn.id = "platform-cutout-scan-btn";
         scanNowBtn.type = "button";
         scanNowBtn.className = "rd-btn rd-btn-primary platform-cutout-scan-cta";
-        if (hasAnyRef) {
+        if (hasAnyRef || !camReady) {
           scanNowBtn.textContent = terrainScanBusy ? "Scanning 3D objects…" : "Scan 3D objects";
           scanNowBtn.disabled = terrainScanBusy || !camReady;
           scanNowBtn.title = !camReady
@@ -4150,9 +4165,7 @@ function renderDashboardPanel({ force = false } = {}) {
         } else {
           scanNowBtn.textContent = terrainScanBusy ? "Saving empty table…" : "Save empty table first";
           scanNowBtn.disabled = terrainScanBusy || !camReady;
-          scanNowBtn.title = !camReady
-            ? CAMERA_REQUIRED_TOOLTIP
-            : "Clear 3D objects from the table, then click to save a clean reference photo.";
+          scanNowBtn.title = "Clear 3D objects from the table, then click to save a clean reference photo.";
           scanNowBtn.addEventListener("click", () => void handleSaveEmptyTableRef());
         }
         primaryScanRow.append(scanNowBtn);
@@ -4161,16 +4174,14 @@ function renderDashboardPanel({ force = false } = {}) {
         const secondaryRow = document.createElement("div");
         secondaryRow.className = "platform-cutout-scan-secondary";
 
-        if (hasAnyRef) {
+        if (hasAnyRef && camReady) {
           const saveRefBtn = document.createElement("button");
           saveRefBtn.id = "platform-cutout-save-ref-btn";
           saveRefBtn.type = "button";
           saveRefBtn.className = "rd-btn rd-btn-ghost";
           saveRefBtn.textContent = emptyTableRefInfo.hasSavedRef ? "Update empty table" : "Save empty table";
-          saveRefBtn.disabled = terrainScanBusy || !camReady;
-          saveRefBtn.title = !camReady
-            ? CAMERA_REQUIRED_TOOLTIP
-            : "Clear physical 3D objects off the table, then click to refresh the empty-table reference photo.";
+          saveRefBtn.disabled = terrainScanBusy;
+          saveRefBtn.title = "Clear physical 3D objects off the table, then click to refresh the empty-table reference photo.";
           saveRefBtn.addEventListener("click", () => void handleSaveEmptyTableRef());
           secondaryRow.append(saveRefBtn);
         }
@@ -4179,10 +4190,13 @@ function renderDashboardPanel({ force = false } = {}) {
         const optToggleBtn = document.createElement("button");
         optToggleBtn.id = "platform-cutout-scan-options-btn";
         optToggleBtn.type = "button";
-        optToggleBtn.className = terrainScanOptionsOpen ? "rd-btn rd-btn-primary" : "rd-btn rd-btn-ghost";
-        optToggleBtn.setAttribute("aria-expanded", terrainScanOptionsOpen ? "true" : "false");
-        optToggleBtn.textContent = `Options · ${sensPreset.label}${terrainScanPaddingMm > 0 ? ` +${terrainScanPaddingMm}mm` : ""} ${terrainScanOptionsOpen ? "▴" : "▾"}`;
-        optToggleBtn.title = "Fine-tune scan sensitivity, edge margin, or replace vs append behavior";
+        optToggleBtn.className = (camReady && terrainScanOptionsOpen) ? "rd-btn rd-btn-primary" : "rd-btn rd-btn-ghost";
+        optToggleBtn.disabled = !camReady;
+        optToggleBtn.setAttribute("aria-expanded", (camReady && terrainScanOptionsOpen) ? "true" : "false");
+        optToggleBtn.textContent = `Options · ${sensPreset.label}${terrainScanPaddingMm > 0 ? ` +${terrainScanPaddingMm}mm` : ""} ${(camReady && terrainScanOptionsOpen) ? "▴" : "▾"}`;
+        optToggleBtn.title = !camReady
+          ? CAMERA_REQUIRED_TOOLTIP
+          : "Fine-tune scan sensitivity, edge margin, or replace vs append behavior";
         optToggleBtn.addEventListener("click", () => {
           terrainScanOptionsOpen = !terrainScanOptionsOpen;
           renderDashboardPanel();
@@ -4191,7 +4205,7 @@ function renderDashboardPanel({ force = false } = {}) {
 
         scanCard.append(scanHead, primaryScanRow, secondaryRow);
 
-        if (terrainScanOptionsOpen) {
+        if (camReady && terrainScanOptionsOpen) {
           const scanOpts = document.createElement("div");
           scanOpts.id = "platform-cutout-scan-options";
           scanOpts.className = "platform-cutout-scan-options";
