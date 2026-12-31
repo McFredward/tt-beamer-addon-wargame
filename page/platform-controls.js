@@ -1622,7 +1622,7 @@ async function handleRun3dTerrainScan() {
       snapshot,
       sensitivity: terrainScanSensitivity,
       paddingMm: terrainScanPaddingMm,
-      useStructuredLight: false,
+      useStructuredLight: true,
       onProgress: (msg) => {
         terrainScanStatus = msg;
         setStatus(msg);
@@ -2592,6 +2592,10 @@ function patchDashboardDynamicState() {
     dmPeekBtn.title = liveCamActive
       ? "Show the digital Battlemap inside unrevealed Fog on Dashboard while revealed areas keep showing live camera"
       : "Requires an active live camera — lets the DM peek at the battlemap under Fog while revealed areas show live camera.";
+  }
+  const scanStatusEl = host.querySelector("#platform-cutout-scan-status");
+  if (scanStatusEl && terrainScanStatus && scanStatusEl.textContent !== terrainScanStatus) {
+    scanStatusEl.textContent = terrainScanStatus;
   }
 
   // 2. Quickbar Undo / Redo / Delete / Clear states (Dock + Fullscreen top bar)

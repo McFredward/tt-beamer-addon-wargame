@@ -36,12 +36,57 @@ export function createWargameRouteHandler({
   battlemapLibrary = null,
   battlemapSources = null,
   aiLocalModels = null,
+  getCameraSnapshot = null,
   readRawBody = null,
   parseJsonBody,
   sendJson,
 }) {
   const bmLibrary = battlemapLibrary || (battlemapsDir ? createBattlemapLibraryService({ battlemapsDir }) : null);
   const bmSources = battlemapSources || (bmLibrary ? createBattlemapSourcesService({ libraryService: bmLibrary }) : null);
+  const scanPatternClients = new Set();
+  let activeScanPattern = null;
+  let scanPatternExpiryTimer = null;
+
+  function formatScanPatternSse(data) {
+    const payload = JSON.stringify(data ?? null);
+    return `event: scan-pattern\ndata: ${payload}\n\n`;
+  }
+
+  function broadcastScanPatternSse(data) {
+    const frame = formatScanPatternSse(data);
+    let sent = 0;
+    for (const client of [...scanPatternClients]) {
+      try {
+        if (client.writableEnded || client.destroyed) {
+          scanPatternClients.delete(client);
+          continue;
+        }
+        client.write(frame);
+        sent += 1;
+      } catch {
+        scanPatternClients.delete(client);
+      }
+    }
+    return sent;
+  }
+
+  function setActiveScanPattern(nextPattern) {
+    if (scanPatternExpiryTimer) {
+      clearTimeout(scanPatternExpiryTimer);
+      scanPatternExpiryTimer = null;
+    }
+    activeScanPattern = nextPattern || null;
+    const sseClients = broadcastScanPatternSse(activeScanPattern);
+    if (activeScanPattern) {
+      // Safety net: never leave a structured-light scan pattern stuck on /output/ if the caller disconnects
+      scanPatternExpiryTimer = setTimeout(() => {
+        scanPatternExpiryTimer = null;
+        activeScanPattern = null;
+        broadcastScanPatternSse(null);
+      }, 8000);
+    }
+    return sseClients;
+  }
 
   function terrainRefFilePath(targetBoardId) {
     const baseDir = dataDir || battlemapsDir;
@@ -686,6 +731,66 @@ export function createWargameRouteHandler({
           }, { touchUsed: false }).catch(() => {});
         }
         sendJson(res, 200, { ok: true, viewport: nextVp, snapshot: snap });
+        return true;
+      }
+
+      // GET /api/platform/wargame/terrain-scan/pattern/stream — SSE stream for /ssr/ structured-light projection patterns
+      if (routePath === "/api/platform/wargame/terrain-scan/pattern/stream" && req.method === "GET") {
+        res.writeHead(200, {
+          "Content-Type": "text/event-stream; charset=utf-8",
+          "Cache-Control": "no-cache, no-transform",
+          Connection: "keep-alive",
+          "X-Accel-Buffering": "no",
+        });
+        res.write(": connected\n\n");
+        res.write(formatScanPatternSse(activeScanPattern));
+        scanPatternClients.add(res);
+        const hb = setInterval(() => {
+          try {
+            if (res.writableEnded || res.destroyed) { clearInterval(hb); scanPatternClients.delete(res); return; }
+            res.write(": ping\n\n");
+          } catch {
+            clearInterval(hb);
+            scanPatternClients.delete(res);
+          }
+        }, 20000);
+        hb.unref?.();
+        const cleanup = () => {
+          clearInterval(hb);
+          scanPatternClients.delete(res);
+        };
+        res.on("close", cleanup);
+        res.on("error", cleanup);
+        return true;
+      }
+
+      // POST /api/platform/wargame/terrain-scan/pattern — project a calibrated structured-light pattern on /ssr/ -> /output/
+      if (routePath === "/api/platform/wargame/terrain-scan/pattern" && req.method === "POST") {
+        if (!requireSameOrigin(req, res)) return true;
+        const body = await parseJsonBody(req);
+        const targetBoardId = body.boardId || boardId;
+        const mode = typeof body.mode === "string" ? body.mode.trim() : null;
+        const allowed = new Set(["dark", "bright", "gray-code", "checker", "stripes"]);
+        const snap = typeof getCameraSnapshot === "function" ? getCameraSnapshot() : null;
+        const frameSequence = Number(snap?.sequence) || 0;
+        if (!mode || !allowed.has(mode)) {
+          const sseClients = setActiveScanPattern(null);
+          sendJson(res, 200, { ok: true, mode: null, sseClients, frameSequence });
+          return true;
+        }
+        const pattern = {
+          id: `wg-scan-${Date.now().toString(36)}`,
+          boardId: targetBoardId,
+          mode,
+          axis: body.axis === "y" ? "y" : "x",
+          bit: Math.max(0, Math.min(10, Math.round(Number(body.bit) || 0))),
+          bits: Math.max(1, Math.min(10, Math.round(Number(body.bits) || 6))),
+          invert: body.invert === true,
+          cols: Math.max(2, Math.min(128, Math.round(Number(body.cols) || 24))),
+          rows: Math.max(2, Math.min(128, Math.round(Number(body.rows) || 14))),
+        };
+        const sseClients = setActiveScanPattern(pattern);
+        sendJson(res, 200, { ok: true, mode, pattern, sseClients, frameSequence });
         return true;
       }
 

@@ -51,6 +51,105 @@ let stageFullMapMode = false; // Dashboard-only: show full battlemap on main sta
 let stageFullMapHoverMode = null; // "pan" | "nw" | "ne" | "sw" | "se" | null
 let stageFullMapDragging = false;
 let lastOverlayStageRectNorm = { x: 0, y: 0, w: 1, h: 1 };
+let activeWargameScanPattern = null;
+let scanPatternSseSource = null;
+let scanPatternSseRetryTimer = null;
+
+function connectWargameScanPatternSseIfOutput(forceOutput = false) {
+  if (typeof window === "undefined" || typeof EventSource !== "function") return;
+  const p = String(window.location?.pathname || "").replace(/\/+$/, "");
+  const isSsr = forceOutput || p === "/ssr" || p.startsWith("/ssr/") || document.body?.dataset?.ssrTab === "true" || document.body?.dataset?.outputRole === "final-output";
+  if (!isSsr || scanPatternSseSource) return;
+  try {
+    const es = new EventSource("/api/platform/wargame/terrain-scan/pattern/stream");
+    scanPatternSseSource = es;
+    es.addEventListener("scan-pattern", (ev) => {
+      try {
+        const parsed = ev.data ? JSON.parse(ev.data) : null;
+        activeWargameScanPattern = (parsed && typeof parsed === "object" && parsed.mode) ? parsed : null;
+      } catch {
+        activeWargameScanPattern = null;
+      }
+    });
+    es.onerror = () => {
+      try { es.close(); } catch {}
+      if (scanPatternSseSource === es) scanPatternSseSource = null;
+      if (!scanPatternSseRetryTimer) {
+        scanPatternSseRetryTimer = setTimeout(() => {
+          scanPatternSseRetryTimer = null;
+          connectWargameScanPatternSseIfOutput();
+        }, 2500);
+      }
+    };
+  } catch { /* ignore */ }
+}
+
+function drawWargameScanPattern(c, width, height, pat) {
+  c.save();
+  c.setTransform(1, 0, 0, 1, 0, 0);
+  c.globalAlpha = 1;
+  c.globalCompositeOperation = "source-over";
+  c.fillStyle = "#000000";
+  c.fillRect(0, 0, width, height);
+  if (pat.mode === "bright") {
+    c.fillStyle = "#ffffff";
+    c.fillRect(0, 0, width, height);
+  } else if (pat.mode === "gray-code") {
+    const bits = Math.max(1, Math.min(10, Number(pat.bits) || 6));
+    const bit = Math.max(0, Math.min(bits - 1, Number(pat.bit) || 0));
+    const invert = pat.invert === true;
+    const count = 1 << bits;
+    const shift = bits - 1 - bit;
+    c.fillStyle = "#ffffff";
+    if (pat.axis === "y") {
+      for (let r = 0; r < count; r++) {
+        const gray = r ^ (r >> 1);
+        const on = Boolean((gray >> shift) & 1) !== invert;
+        if (!on) continue;
+        const y0 = Math.floor((r * height) / count);
+        const y1 = Math.ceil(((r + 1) * height) / count);
+        c.fillRect(0, y0, width, Math.max(1, y1 - y0));
+      }
+    } else {
+      for (let col = 0; col < count; col++) {
+        const gray = col ^ (col >> 1);
+        const on = Boolean((gray >> shift) & 1) !== invert;
+        if (!on) continue;
+        const x0 = Math.floor((col * width) / count);
+        const x1 = Math.ceil(((col + 1) * width) / count);
+        c.fillRect(x0, 0, Math.max(1, x1 - x0), height);
+      }
+    }
+  } else if (pat.mode === "checker") {
+    const cols = Math.max(2, Math.min(128, Number(pat.cols) || 24));
+    const rows = Math.max(2, Math.min(128, Number(pat.rows) || 14));
+    const invert = pat.invert === true;
+    c.fillStyle = "#ffffff";
+    for (let r = 0; r < rows; r++) {
+      const y0 = Math.floor((r * height) / rows);
+      const y1 = Math.ceil(((r + 1) * height) / rows);
+      for (let col = 0; col < cols; col++) {
+        if ((((r + col) & 1) === 0) === invert) continue;
+        const x0 = Math.floor((col * width) / cols);
+        const x1 = Math.ceil(((col + 1) * width) / cols);
+        c.fillRect(x0, y0, Math.max(1, x1 - x0), Math.max(1, y1 - y0));
+      }
+    }
+  } else if (pat.mode === "stripes") {
+    const cols = Math.max(2, Math.min(128, Number(pat.cols) || 24));
+    const invert = pat.invert === true;
+    c.fillStyle = "#ffffff";
+    for (let col = 0; col < cols; col++) {
+      if (((col & 1) === 0) === invert) continue;
+      const x0 = Math.floor((col * width) / cols);
+      const x1 = Math.ceil(((col + 1) * width) / cols);
+      c.fillRect(x0, 0, Math.max(1, x1 - x0), height);
+    }
+  }
+  c.restore();
+}
+
+connectWargameScanPatternSseIfOutput();
 let previewRuler = null; // local drag-in-progress ruler before mouseup
 let previewStamp = null; // local drag-in-progress cone/beam stamp before mouseup
 let scaleCalibrationBox = false; // shows exact 12"x12" (or 30x30cm) calibration square when toggled
@@ -3788,6 +3887,11 @@ function drawBoardPlatformOverlays(c, board, { boardId = null, width, height, no
   if (!width || !height) return;
   const activeId = boardId || board?.id || null;
   if (!activeId) return;
+  if (output) connectWargameScanPatternSseIfOutput(true);
+  if (output && activeWargameScanPattern && (!activeWargameScanPattern.boardId || activeWargameScanPattern.boardId === activeId)) {
+    drawWargameScanPattern(c, width, height, activeWargameScanPattern);
+    return;
+  }
   const matchedBoard = board && board.id === activeId ? board : null;
   lastDrawnBoard = matchedBoard || { id: activeId, rooms: [] };
   if (calibrationPreview && calibrationPreview.boardId === activeId && calibrationPreview.tableShape) {

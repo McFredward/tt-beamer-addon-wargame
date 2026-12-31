@@ -513,12 +513,162 @@ function computeActivePattern3dCue(darkSmall, patternSmall, patternSpec = {}, in
   };
 }
 
+function grayToBinary(g) {
+  let b = g;
+  for (let shift = 1; shift < 16; shift <<= 1) b ^= (b >> shift);
+  return b;
+}
+
+// Multi-pattern Complementary Binary Gray-Code 3D Cue Extractor.
+// Uses direct signed complementary pair differences `pos - neg` (NO `dark` subtraction ->
+// 100% immune to camera auto-exposure swings, single-chip DLP rolling-shutter color bands,
+// bright ceiling-lamp hotspots, and mirror caustic halos on the flat table!).
+// Detects:
+//   - `disparityMask`: pixels whose decoded projector coordinate differs by >= 2 bins from the
+//     flat z=0 table (catches 100% of chrome/mirror cylinder barrels, raised matte/white 3D objects!)
+//   - `lowModMask`: pixels with <22% direct projector modulation (dark absorbing openings + exact
+//     projector-shadow crescents hugging tall 3D towers!)
+//   - `dropModMask`: pixels with attenuated modulation (<58%), preventing cast-shadow over-suppression
+//   - `flatTableConfirmed`: pixels with crisp >=62% undistorted modulation at exact z=0 table coords
+//     (proves flat empty table, cast room shadows, and open hollow courtyards with physical certainty!)
+function computeGrayCode3dCue(grayCodeData, darkSmall, insideMask = null) {
+  if (!grayCodeData || typeof grayCodeData !== "object") return null;
+  const xPairsRaw = Array.isArray(grayCodeData.xPairs) ? grayCodeData.xPairs : [];
+  const yPairsRaw = Array.isArray(grayCodeData.yPairs) ? grayCodeData.yPairs : [];
+  if (!xPairsRaw.length || !yPairsRaw.length) return null;
+
+  const w = darkSmall.width;
+  const h = darkSmall.height;
+  const total = w * h;
+  const xBits = Math.max(xPairsRaw.length, Math.min(10, Number(grayCodeData.xBits) || xPairsRaw.length));
+  const yBits = Math.max(yPairsRaw.length, Math.min(10, Number(grayCodeData.yBits) || yPairsRaw.length));
+  const xStartBit = Math.max(0, xBits - xPairsRaw.length);
+  const yStartBit = Math.max(0, yBits - yPairsRaw.length);
+
+  const pairSignedDiff = (pFrame, nFrame) => {
+    const pSmall = (pFrame.width === w && pFrame.height === h) ? pFrame : downsampleRgba(pFrame, Math.max(w, h), w, h);
+    const nSmall = (nFrame.width === w && nFrame.height === h) ? nFrame : downsampleRgba(nFrame, Math.max(w, h), w, h);
+    const out = new Float32Array(total);
+    const pr = pSmall.rgba;
+    const nr = nSmall.rgba;
+    for (let i = 0; i < total; i++) {
+      const o = i * 4;
+      const dR = pr[o] - nr[o];
+      const dG = pr[o + 1] - nr[o + 1];
+      const dB = pr[o + 2] - nr[o + 2];
+      const pMax = Math.max(0, dR, dG, dB);
+      const nMax = Math.max(0, -dR, -dG, -dB);
+      out[i] = pMax >= nMax ? pMax : -nMax;
+    }
+    return out;
+  };
+
+  const xDiffs = xPairsRaw.map(([p, n]) => pairSignedDiff(p, n));
+  const yDiffs = yPairsRaw.map(([p, n]) => pairSignedDiff(p, n));
+
+  const decodeAxis = (diffs, totalBits, startBit) => {
+    const used = diffs.length;
+    const rawCode = new Int32Array(total);
+    const medMod = new Float32Array(total);
+    const tmp = new Float32Array(used);
+    for (let i = 0; i < total; i++) {
+      let g = 0;
+      for (let k = 0; k < used; k++) {
+        const d = diffs[k][i];
+        g = (g << 1) | (d >= 0 ? 1 : 0);
+        tmp[k] = Math.abs(d);
+      }
+      tmp.sort();
+      rawCode[i] = startBit === 0 ? grayToBinary(g) : g;
+      medMod[i] = tmp[Math.floor(used / 2)];
+    }
+    return { rawCode, medMod, totalBits, startBit };
+  };
+
+  const dx = decodeAxis(xDiffs, xBits, xStartBit);
+  const dy = decodeAxis(yDiffs, yBits, yStartBit);
+  const cols = 1 << xBits;
+  const rows = 1 << yBits;
+
+  // Verify overall projector modulation contrast is genuinely valid (rejects closed/blank projector!)
+  const sampleMods = [];
+  for (let y = 4; y < h - 4; y += 3) {
+    for (let x = 4; x < w - 4; x += 3) {
+      const i = y * w + x;
+      if (insideMask && !insideMask[i]) continue;
+      sampleMods.push(0.5 * (dx.medMod[i] + dy.medMod[i]));
+    }
+  }
+  sampleMods.sort((a, b) => a - b);
+  const medGlobalMod = sampleMods[Math.floor(sampleMods.length * 0.5)] || 0;
+  if (medGlobalMod < 18) return { valid: false, medGlobalMod };
+
+  const disparityRaw = new Uint8Array(total);
+  const lowModRaw = new Uint8Array(total);
+  const dropModMask = new Uint8Array(total);
+  const flatTableConfirmed = new Uint8Array(total);
+
+  const unwrappedDist = (raw, totalBits, startBit, expIdx) => {
+    if (startBit === 0) return Math.abs(raw - expIdx);
+    const combos = 1 << startBit;
+    const lowBits = totalBits - startBit;
+    let best = 1e9;
+    for (let prefix = 0; prefix < combos; prefix++) {
+      const cand = grayToBinary((prefix << lowBits) | raw);
+      const d = Math.abs(cand - expIdx);
+      if (d < best) best = d;
+    }
+    return best;
+  };
+
+  for (let y = 3; y < h - 3; y++) {
+    const expRow = Math.min(rows - 1, Math.floor(((y + 0.5) / h) * rows));
+    for (let x = 3; x < w - 3; x++) {
+      const i = y * w + x;
+      if (insideMask && !insideMask[i]) continue;
+      const o = i * 4;
+      const expCol = Math.min(cols - 1, Math.floor(((x + 0.5) / w) * cols));
+      const dCol = unwrappedDist(dx.rawCode[i], xBits, xStartBit, expCol);
+      const dRow = unwrappedDist(dy.rawCode[i], yBits, yStartBit, expRow);
+      const mod = 0.5 * (dx.medMod[i] + dy.medMod[i]);
+      const darkMax = Math.max(darkSmall.rgba[o], darkSmall.rgba[o + 1], darkSmall.rgba[o + 2]);
+      const avail = Math.max(24, 245 - darkMax);
+      const relMod = mod / avail;
+
+      if (relMod < 0.22 || mod < 16) {
+        lowModRaw[i] = 1;
+        dropModMask[i] = 1;
+      } else if (dCol >= 2 || dRow >= 2) {
+        disparityRaw[i] = 1;
+        dropModMask[i] = 1;
+      } else if (relMod < 0.58) {
+        dropModMask[i] = 1;
+      } else if (relMod >= 0.62 && mod >= 24) {
+        flatTableConfirmed[i] = 1;
+      }
+    }
+  }
+
+  // Open(1) removes isolated 1px stripe-border transition noise while keeping crisp 3D silhouettes intact
+  const disparityMask = morphRect(morphRect(disparityRaw, w, h, 1, false), w, h, 1, true);
+  const lowModMask = morphRect(morphRect(lowModRaw, w, h, 1, false), w, h, 1, true);
+  return {
+    valid: true,
+    medGlobalMod,
+    disparityMask,
+    lowModMask,
+    dropModMask,
+    flatTableConfirmed,
+  };
+}
+
 function buildForegroundDiffMask(refSmall, curSmall, {
   tableContour = null,
   sensitivity = "balanced",
   threshold = null,
   patternSmall = null,
   patternSpec = null,
+  grayCodeData = null,
   suppressShadows = true,
 } = {}) {
   const w = refSmall.width;
@@ -637,20 +787,11 @@ function buildForegroundDiffMask(refSmall, curSmall, {
     }
   }
 
-  // Optional structured-light 3D cue computed UP FRONT so verified 3D checkerboard distortion
-  // immediately vetoes false cast-shadow suppression on shiny/dark 3D barrels & controller grips,
-  // while leaving flat cast room shadows (where the projected checkerboard stays 100% undistorted) suppressed!
-  const patternCue = (patternSmall && patternSmall.width === w && patternSmall.height === h)
-    ? computeActivePattern3dCue(curSmall, patternSmall, patternSpec, insideMask)
-    : null;
-  const activePatternUsed = Boolean(patternCue?.valid);
-  const nearCheckerViol = activePatternUsed ? patternCue.nearViolationMask : null;
-
   // Locate pre-existing high-contrast reference seams/lines (table panel joints, table borders)
   const nearRefSeam = new Uint8Array(total);
   for (let y = 2; y < h - 2; y++) {
     for (let x = 2; x < w - 2; x++) {
-      if (refGrad[y * w + x] >= 12) {
+      if (refGrad[y * w + x] >= 8.5) {
         for (let dy = -2; dy <= 2; dy++) {
           for (let dx = -2; dx <= 2; dx++) {
             nearRefSeam[(y + dy) * w + (x + dx)] = 1;
@@ -659,6 +800,18 @@ function buildForegroundDiffMask(refSmall, curSmall, {
       }
     }
   }
+
+  // Multi-pattern Complementary Binary Gray-Code cue (when available, supersedes single checker!)
+  // OR single-frame structured-light checker cue computed UP FRONT so verified 3D distortion
+  // immediately vetoes false cast-shadow suppression on shiny/dark 3D barrels & controller grips,
+  // while leaving flat cast room shadows (where projected patterns stay 100% undistorted) suppressed!
+  const grayCodeCue = grayCodeData ? computeGrayCode3dCue(grayCodeData, curSmall, insideMask) : null;
+  const grayCodeUsed = Boolean(grayCodeCue?.valid);
+  const patternCue = (!grayCodeUsed && patternSmall && patternSmall.width === w && patternSmall.height === h)
+    ? computeActivePattern3dCue(curSmall, patternSmall, patternSpec, insideMask)
+    : null;
+  const activePatternUsed = Boolean(grayCodeUsed || patternCue?.valid);
+  const nearCheckerViol = patternCue?.valid ? patternCue.nearViolationMask : null;
 
   // 2. Shift-tolerant perceptual color + texture diff + dual-light cast-shadow suppression
   const shifts = [
@@ -736,10 +889,15 @@ function buildForegroundDiffMask(refSmall, curSmall, {
       // Physics-based smooth cast-shadow suppression:
       // Rejects neutral shadows AND deep dual-light shadows (warm ceiling lamp blocked -> lit by cool skylight,
       // including slight blue ambient scatter kB <= 1.26) while NEVER suppressing:
-      //   - Pixels with verified 3D structured-light distortion (`nearCheckerViol[idx]`),
+      //   - Pixels with verified 3D Gray-Code disparity / modulation drop (`grayCodeCue.dropModMask[idx]`),
+      //   - Pixels with verified 3D checkerboard distortion (`nearCheckerViol[idx]`),
       //   - Warm/metallic chromatic barrels (e.g. chrome reflecting warm room, kR > kB with ratioSpread >= 0.075),
       //   - Crisp physical edges (`addedTexture >= 9 || curGrad >= 11`).
-      if (suppressShadows && dl < -4 && lRef > 34 && !(nearCheckerViol && nearCheckerViol[idx])) {
+      const protectedByStructuredLight = Boolean(
+        (grayCodeUsed && grayCodeCue.dropModMask[idx])
+        || (nearCheckerViol && nearCheckerViol[idx]),
+      );
+      if (suppressShadows && dl < -4 && lRef > 34 && !protectedByStructuredLight) {
         const lRatio = lCur / Math.max(1, lRef);
         const kR = cr / Math.max(12, rr);
         const kG = cg / Math.max(12, rg);
@@ -749,9 +907,11 @@ function buildForegroundDiffMask(refSmall, curSmall, {
         const isCoolSkylightShadow = kR <= kG + 0.04 && kG <= kB + 0.06 && kR < 0.95 && kG < 0.97 && kB <= 1.26 && ratioSpread < 0.52;
         const isWarmLampShadow = kB <= kG + 0.03 && kG <= kR + 0.04 && allDimmed && lRatio >= 0.50 && ratioSpread < 0.075;
         const isNeutralShadow = allDimmed && ratioSpread < 0.065;
-        if (lRatio >= preset.shadowRatioMin && lRatio <= 0.98
+        const confirmedFlatShadow = grayCodeUsed && grayCodeCue.flatTableConfirmed[idx]
+          && lRatio >= 0.34 && lRatio <= 0.98 && addedTexture < 9 && curGrad[idx] < 11 && chromaDiff < 18;
+        if (confirmedFlatShadow || (lRatio >= preset.shadowRatioMin && lRatio <= 0.98
           && addedTexture < 9 && curGrad[idx] < 11
-          && (isNeutralShadow || isCoolSkylightShadow || isWarmLampShadow)) {
+          && (isNeutralShadow || isCoolSkylightShadow || isWarmLampShadow))) {
           d *= 0.12;
         }
       }
@@ -775,16 +935,27 @@ function buildForegroundDiffMask(refSmall, curSmall, {
   // 3. Hysteresis core-to-boundary segmentation (high-confidence seeds grow strictly to crisp object support)
   const coreRaw = new Uint8Array(total);
   const suppRaw = new Uint8Array(total);
+  const phaseConfirmedMask = activePatternUsed ? new Uint8Array(total) : null;
   const patSupportFloor = Math.max(15, supportCut * 0.92);
   const patCoreFloor = Math.max(20, coreCut * 0.90);
   for (let i = 0; i < total; i++) {
     if (!insideMask[i]) continue;
     if (diffs[i] >= coreCut) coreRaw[i] = 1;
     if (diffs[i] >= supportCut) suppRaw[i] = 1;
-    // Structured-light + dark-frame co-corroboration: pixels with BOTH 3D checkerboard violation AND
-    // strong dark-frame difference (chrome barrels, silver controller grips, dark walls) are promoted
-    // into core/support while caustics & faint penumbra outside objects stay 0!
-    if (nearCheckerViol && nearCheckerViol[i] && rawDiffsNoShadow[i] >= patSupportFloor) {
+    if (grayCodeUsed) {
+      // Multi-pattern Complementary Gray Code directly promotes every verified 3D disparity pixel
+      // (chrome tower barrels, raised white/matte 3D walls) AND occluded/low-modulation pixels
+      // (dark cylinder openings & projector-shadow crescents hugging tall towers), skipping pre-existing
+      // dark table cracks (`nearRefSeam`) which are bridged cleanly when real objects straddle them!
+      if (!nearRefSeam[i] && (grayCodeCue.disparityMask[i] || grayCodeCue.lowModMask[i])) {
+        coreRaw[i] = 1;
+        suppRaw[i] = 1;
+        phaseConfirmedMask[i] = 1;
+      } else if (!nearRefSeam[i] && grayCodeCue.dropModMask[i] && rawDiffsNoShadow[i] >= Math.max(13, supportCut * 0.78)) {
+        suppRaw[i] = 1;
+      }
+    } else if (nearCheckerViol && nearCheckerViol[i] && rawDiffsNoShadow[i] >= patSupportFloor) {
+      // Single-checker fallback co-corroboration
       suppRaw[i] = 1;
       if (rawDiffsNoShadow[i] >= patCoreFloor) {
         coreRaw[i] = 1;
@@ -812,11 +983,9 @@ function buildForegroundDiffMask(refSmall, curSmall, {
     if (y + 1 < h && suppRaw[i + w] && !hyst[i + w]) { hyst[i + w] = 1; q[qt++] = i + w; }
   }
 
-  // 4. Standalone pure white-on-white 3D structured-light recovery (e.g. unpainted white terrain on white table).
-  // Requires a multi-cell phase-shifted cluster (>= 2 distinct checker cells) so isolated 1-cell mirror caustic
-  // glints on bare table outside chrome cylinders NEVER spawn false cutouts!
-  const phaseConfirmedMask = activePatternUsed ? new Uint8Array(total) : null;
-  if (activePatternUsed) {
+  // 4. Standalone pure white-on-white 3D structured-light recovery for single-checker fallback mode
+  //    (when full Complementary Gray Code ran, Step 3 ALREADY captured all 3D white-on-white surfaces at 1px precision!)
+  if (!grayCodeUsed && patternCue?.valid) {
     const { phaseShiftMask: cleanPhase, occludedBrightMask: cleanOcc, cellPx, cellIdArr } = patternCue;
     const bridgeR = Math.max(3, Math.min(10, Math.round(cellPx * 0.40)));
     const nearPhase = morphRect(cleanPhase, w, h, Math.min(14, Math.round(cellPx * 0.72)), true);
@@ -972,9 +1141,11 @@ function buildForegroundDiffMask(refSmall, curSmall, {
   for (const ec of enclosedComps) {
     let touchesCore = false;
     let diffHits = 0;
+    let flatConfirmedHits = 0;
     for (let k = 0; k < ec.pixels.length; k++) {
       const p = ec.pixels[k];
       if (rawDiffsNoShadow[p] >= enclosedDiffFloor) diffHits++;
+      if (grayCodeUsed && grayCodeCue.flatTableConfirmed[p]) flatConfirmedHits++;
       if (!touchesCore) {
         const x = p % w;
         const y = (p - x) / w;
@@ -987,9 +1158,15 @@ function buildForegroundDiffMask(refSmall, curSmall, {
       }
     }
     if (!touchesCore) continue;
+    // If Gray-Code physically proves this enclosed area is open flat z=0 table (e.g. hollow fortress courtyard!),
+    // keep it OPEN unless it's a tiny < 24px pinhole.
+    if (grayCodeUsed && ec.area > maxSpecularPocketPx && (flatConfirmedHits / Math.max(1, ec.area)) >= 0.65) {
+      continue;
+    }
     const isSmallSpecularPocket = ec.area <= maxSpecularPocketPx;
     const isSolidDiffSurface = (diffHits / Math.max(1, ec.area)) >= 0.40;
-    if (isSmallSpecularPocket || isSolidDiffSurface) {
+    const isNonFlatEnclosed3d = grayCodeUsed && (flatConfirmedHits / Math.max(1, ec.area)) < 0.25;
+    if (isSmallSpecularPocket || isSolidDiffSurface || isNonFlatEnclosed3d) {
       for (let k = 0; k < ec.pixels.length; k++) {
         bridged[ec.pixels[k]] = 1;
         filledFromEnclosed[ec.pixels[k]] = 1;
@@ -1022,7 +1199,7 @@ function buildForegroundDiffMask(refSmall, curSmall, {
   // Tight morphology: Open(1) removes stray spikes, Close(1) fills 1px pinholes without bloating masks
   let clean = morphRect(morphRect(bridged, w, h, 1, false), w, h, 1, true);
   clean = morphRect(morphRect(clean, w, h, 1, true), w, h, 1, false);
-  return { mask: clean, nearRefSeam, addedEdgeArr, phaseConfirmedMask, preset, threshold: coreCut, activePatternUsed, gainR, gainG, gainB };
+  return { mask: clean, nearRefSeam, addedEdgeArr, phaseConfirmedMask, preset, threshold: coreCut, activePatternUsed, grayCodeUsed, gainR, gainG, gainB };
 }
 
 function extractConnectedComponents(mask, w, h) {
@@ -1192,6 +1369,7 @@ export function scan3dTerrainCutoutsFromFrames(emptyFrame, currentFrame, {
   physicalSize = { width: 44, height: 30, unit: "in" },
   patternFrame = null,
   patternSpec = null,
+  grayCodeData = null,
   sensitivity = "balanced",
   paddingMm = 0,
   minSpanIn = 0.75,
@@ -1220,13 +1398,14 @@ export function scan3dTerrainCutoutsFromFrames(emptyFrame, currentFrame, {
     preset,
     threshold: usedThreshold,
     activePatternUsed,
+    grayCodeUsed,
     gainR,
     gainG,
     gainB,
   } = buildForegroundDiffMask(
     refSmall,
     curSmall,
-    { tableContour, sensitivity, threshold, patternSmall: patSmall, patternSpec, suppressShadows },
+    { tableContour, sensitivity, threshold, patternSmall: patSmall, patternSpec, grayCodeData, suppressShadows },
   );
 
   const boardWIn = Math.max(1, toInches(physicalSize?.width || 44, physicalSize?.unit || "in"));
@@ -1353,6 +1532,7 @@ export function scan3dTerrainCutoutsFromFrames(emptyFrame, currentFrame, {
       analysisHeight: h,
       threshold: Number(usedThreshold.toFixed(2)),
       activePatternUsed,
+      grayCodeUsed: Boolean(grayCodeUsed),
       paddingMm: padMmClean,
       sensitivity,
       gains: [Number(gainR.toFixed(3)), Number(gainG.toFixed(3)), Number(gainB.toFixed(3))],

@@ -107,7 +107,13 @@ function rgbaFrameToJpegDataUrl(frame, quality = 0.88) {
   return cv.toDataURL("image/jpeg", quality);
 }
 
-async function fetchRectifiedLiveFrame(boardId, calMap, { afterSeq = 0, outWidth = 720, physicalSize = null } = {}) {
+async function fetchRectifiedLiveFrame(boardId, calMap, {
+  afterSeq = 0,
+  outWidth = 560,
+  outHeight = null,
+  physicalSize = null,
+  cachedLutRef = null,
+} = {}) {
   const raw = await fetchLiveCameraBlobToRgba({ afterSeq, timeoutMs: 2600 });
   const aspect = (calMap?.aspectRatio > 0.25 && calMap.aspectRatio < 4.5)
     ? calMap.aspectRatio
@@ -115,17 +121,32 @@ async function fetchRectifiedLiveFrame(boardId, calMap, { afterSeq = 0, outWidth
       ? (Number(physicalSize.width) / Number(physicalSize.height))
       : (raw.width / Math.max(1, raw.height)));
   const outW = Math.max(120, Math.round(outWidth));
-  const outH = Math.max(80, Math.round(outW / Math.max(0.25, aspect)));
+  const outH = outHeight ? Math.max(80, Math.round(outHeight)) : Math.max(80, Math.round(outW / Math.max(0.25, aspect)));
 
   if (calMap?.available && calMap.grid && Array.isArray(calMap.surface) && calMap.surface.length > 0) {
-    const mapper = buildBoardToCameraMapper({
-      grid: calMap.grid,
-      surface: calMap.surface,
-      cameraWidth: raw.width,
-      cameraHeight: raw.height,
-    });
-    if (mapper) {
-      const lut = buildRectificationLut(mapper, outW, outH);
+    let lut = (cachedLutRef && cachedLutRef.lut && cachedLutRef.camW === raw.width && cachedLutRef.camH === raw.height
+      && cachedLutRef.outW === outW && cachedLutRef.outH === outH)
+      ? cachedLutRef.lut
+      : null;
+    if (!lut) {
+      const mapper = buildBoardToCameraMapper({
+        grid: calMap.grid,
+        surface: calMap.surface,
+        cameraWidth: raw.width,
+        cameraHeight: raw.height,
+      });
+      if (mapper) {
+        lut = buildRectificationLut(mapper, outW, outH);
+        if (cachedLutRef) {
+          cachedLutRef.lut = lut;
+          cachedLutRef.camW = raw.width;
+          cachedLutRef.camH = raw.height;
+          cachedLutRef.outW = outW;
+          cachedLutRef.outH = outH;
+        }
+      }
+    }
+    if (lut) {
       const rect = warpRgbaWithLut(raw, lut);
       return { ...rect, sequence: raw.sequence, rectified: true };
     }
@@ -151,6 +172,14 @@ async function setProjectorScanPattern(boardId, mode, extra = {}) {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ boardId, mode, ...extra }),
+  });
+}
+
+async function setWargameScanPattern(boardId, body) {
+  return fetchJson("/api/platform/wargame/terrain-scan/pattern", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ boardId, ...body }),
   });
 }
 
@@ -224,7 +253,7 @@ export async function runOneShot3dTerrainScan(boardId, {
     throw new Error("No empty-table reference found. Clear the table and click 'Save empty table' first (or run Auto-Calibrate Table).");
   }
 
-  const emptyFrame = await loadImageUrlToRgba(refUrl, { maxWidth: 720 });
+  const emptyFrame = await loadImageUrlToRgba(refUrl, { maxWidth: 560 });
   const phys = snapshot?.config?.physicalSize ?? { width: 44, height: 30, unit: "in" };
   const tableContour = snapshot?.config?.surface?.tableShape?.fitMode === "table-shape"
     ? (snapshot?.config?.surface?.tableShape?.contour ?? null)
@@ -233,32 +262,111 @@ export async function runOneShot3dTerrainScan(boardId, {
   let darkFrame = null;
   let checkerFrame = null;
   let patternSpec = null;
-  let patternFlashed = false;
+  let grayCodeData = null;
+  let corePatternFlashed = false;
+  let wargamePatternFlashed = false;
+  const cachedLutRef = {};
 
   try {
-    onProgress("Blanking projector & scanning 3D terrain…");
-    const darkRes = await setProjectorScanPattern(boardId, "dark");
-    patternFlashed = true;
-    await sleep(340);
-    darkFrame = await fetchRectifiedLiveFrame(boardId, calMap, {
-      afterSeq: (Number(darkRes?.frameSequence) || 0) + 1,
-      outWidth: emptyFrame.width,
-      physicalSize: phys,
-    });
+    // Prefer Multi-Pattern Complementary Binary Gray Code (128x64 via 11 complementary X+Y pairs)
+    // directly over /ssr/ -> /output/ when /ssr/ is streaming! Immune to DLP color-wheel banding,
+    // camera auto-exposure swings, cast shadows, bright lamp hotspots, and mirror-chrome reflections.
+    let usedSsrGrayCode = false;
+    if (useStructuredLight && calMap?.available) {
+      const darkWg = await setWargameScanPattern(boardId, { mode: "dark" }).catch(() => null);
+      if (darkWg?.ok && Number(darkWg.sseClients) > 0) {
+        wargamePatternFlashed = true;
+        usedSsrGrayCode = true;
+        const xBits = 7; // 128 cols (~1.15 cm bin), bits 1..6 (6 pairs)
+        const yBits = 6; // 64 rows (~1.25 cm bin), bits 1..5 (5 pairs)
+        const totalSteps = 1 + (xBits - 1) * 2 + (yBits - 1) * 2; // 23 frames (~6s)
+        let step = 1;
+        onProgress(`Scanning 3D patterns (${step} / ${totalSteps})…`);
+        await sleep(360);
+        darkFrame = await fetchRectifiedLiveFrame(boardId, calMap, {
+          afterSeq: (Number(darkWg.frameSequence) || 0) + 1,
+          outWidth: emptyFrame.width,
+          outHeight: emptyFrame.height,
+          physicalSize: phys,
+          cachedLutRef,
+        });
 
-    if (useStructuredLight && Number(darkRes?.outputClients) > 0 && calMap?.available) {
-      onProgress("Scanning 3D height cue (structured light)…");
-      patternSpec = { mode: "checker", cols: 24, rows: 14 };
-      const chkRes = await setProjectorScanPattern(boardId, "checker", { cols: 24, rows: 14 });
-      await sleep(320);
-      checkerFrame = await fetchRectifiedLiveFrame(boardId, calMap, {
-        afterSeq: (Number(chkRes?.frameSequence) || 0) + 1,
+        const xPairs = [];
+        for (let bit = 1; bit < xBits; bit++) {
+          const pair = [];
+          for (const invert of [false, true]) {
+            step++;
+            onProgress(`Scanning 3D patterns (${step} / ${totalSteps})…`);
+            const p = await setWargameScanPattern(boardId, { mode: "gray-code", axis: "x", bits: xBits, bit, invert });
+            await sleep(260);
+            const f = await fetchRectifiedLiveFrame(boardId, calMap, {
+              afterSeq: (Number(p?.frameSequence) || 0) + 1,
+              outWidth: emptyFrame.width,
+              outHeight: emptyFrame.height,
+              physicalSize: phys,
+              cachedLutRef,
+            });
+            pair.push(f);
+          }
+          xPairs.push(pair);
+        }
+
+        const yPairs = [];
+        for (let bit = 1; bit < yBits; bit++) {
+          const pair = [];
+          for (const invert of [false, true]) {
+            step++;
+            onProgress(`Scanning 3D patterns (${step} / ${totalSteps})…`);
+            const p = await setWargameScanPattern(boardId, { mode: "gray-code", axis: "y", bits: yBits, bit, invert });
+            await sleep(260);
+            const f = await fetchRectifiedLiveFrame(boardId, calMap, {
+              afterSeq: (Number(p?.frameSequence) || 0) + 1,
+              outWidth: emptyFrame.width,
+              outHeight: emptyFrame.height,
+              physicalSize: phys,
+              cachedLutRef,
+            });
+            pair.push(f);
+          }
+          yPairs.push(pair);
+        }
+
+        grayCodeData = { xBits, yBits, xPairs, yPairs };
+      }
+    }
+
+    if (!usedSsrGrayCode) {
+      onProgress("Blanking projector & scanning 3D terrain…");
+      const darkRes = await setProjectorScanPattern(boardId, "dark");
+      corePatternFlashed = true;
+      await sleep(340);
+      darkFrame = await fetchRectifiedLiveFrame(boardId, calMap, {
+        afterSeq: (Number(darkRes?.frameSequence) || 0) + 1,
         outWidth: emptyFrame.width,
+        outHeight: emptyFrame.height,
         physicalSize: phys,
+        cachedLutRef,
       });
+
+      if (useStructuredLight && Number(darkRes?.outputClients) > 0 && calMap?.available) {
+        onProgress("Scanning 3D height cue (structured light)…");
+        patternSpec = { mode: "checker", cols: 24, rows: 14 };
+        const chkRes = await setProjectorScanPattern(boardId, "checker", { cols: 24, rows: 14 });
+        await sleep(320);
+        checkerFrame = await fetchRectifiedLiveFrame(boardId, calMap, {
+          afterSeq: (Number(chkRes?.frameSequence) || 0) + 1,
+          outWidth: emptyFrame.width,
+          outHeight: emptyFrame.height,
+          physicalSize: phys,
+          cachedLutRef,
+        });
+      }
     }
   } finally {
-    if (patternFlashed) {
+    if (wargamePatternFlashed) {
+      await setWargameScanPattern(boardId, { mode: null }).catch(() => {});
+    }
+    if (corePatternFlashed) {
       await setProjectorScanPattern(boardId, null).catch(() => {});
     }
   }
@@ -269,6 +377,7 @@ export async function runOneShot3dTerrainScan(boardId, {
     physicalSize: phys,
     patternFrame: checkerFrame,
     patternSpec,
+    grayCodeData,
     sensitivity,
     paddingMm,
   });

@@ -399,3 +399,98 @@ test("detects full warm-chrome cylinder barrel + glossy seam-straddling grip whi
     assert.equal(pointInPoly([142 / w, 95 / h], ctrl.outer), true, `Lower-left glossy grip across seam must be masked on '${sens}'`);
   }
 });
+
+test("multi-pattern Complementary Gray Code detects table-colored mirror cylinder wall & preserves hollow courtyard while rejecting cast shadows and seams", () => {
+  const w = 256;
+  const h = 144;
+  const empty = makeFrame(w, h, [140, 144, 150]);
+  const dark = makeFrame(w, h, [140, 144, 150]);
+
+  // Pre-existing vertical dark table seam at x = 110 (absorbs projector light -> lowMod on seam!)
+  fillRect(empty, 109, 0, 111, h, [30, 32, 36]);
+  fillRect(dark, 109, 0, 111, h, [30, 32, 36]);
+
+  // Object 1: Chrome cylinder at x=165..205, y=35..105 whose left half matches empty table color in dark frame!
+  fillRect(dark, 165, 35, 205, 52, [36, 40, 44]); // dark top opening
+  // Left wall (x=165..185, y=52..105) intentionally left identical to table [140,144,150] in dark frame!
+  fillRect(dark, 185, 52, 205, 105, [76, 80, 74]); // warm right wall
+
+  // Cast shadow to the right of the cylinder (x=206..245, y=52..105)
+  fillRect(dark, 206, 52, 245, 105, [92, 102, 122]);
+
+  // Object 2: Hollow fortress with open flat-table courtyard at x=24..88, y=32..104 (courtyard x=42..70, y=50..86)
+  fillRect(dark, 24, 32, 88, 104, [42, 48, 54]);
+  fillRect(dark, 42, 50, 70, 86, [140, 144, 150]);
+
+  // Synthesize Complementary Gray Code (7 X-bits bits 1..6 + 6 Y-bits bits 1..5, with AE drop + DLP yellow/cyan bands!)
+  const xBits = 7;
+  const yBits = 6;
+  const cols = 1 << xBits;
+  const rows = 1 << yBits;
+  const renderBitFrame = (axis, totalBits, bit, invert) => {
+    const out = makeFrame(w, h, [0, 0, 0]);
+    const count = 1 << totalBits;
+    const shift = totalBits - 1 - bit;
+    for (let y = 0; y < h; y++) {
+      const isYellow = ((y >> 4) % 2) === 0;
+      for (let x = 0; x < w; x++) {
+        const off = (y * w + x) * 4;
+        // Simulate camera AE dropping baseline by 20% compared to dark frame!
+        const baseR = Math.round(dark.rgba[off] * 0.8);
+        const baseG = Math.round(dark.rgba[off + 1] * 0.8);
+        const baseB = Math.round(dark.rgba[off + 2] * 0.8);
+
+        const onSeam = x >= 109 && x < 111;
+        const onCylTop = x >= 165 && x < 205 && y >= 35 && y < 52;
+        const onCylBarrel = x >= 165 && x < 205 && y >= 52 && y < 105;
+        const onFortWall = x >= 24 && x < 88 && y >= 32 && y < 104 && !(x >= 42 && x < 70 && y >= 50 && y < 86);
+
+        let lift = 0;
+        if (onSeam || onCylTop) {
+          lift = 4; // dark crack or dark top cavity absorbs projector light
+        } else {
+          // Mirror chrome barrel reflects table 22px away (shifted projector coord!); fort wall shifted 12px!
+          const srcX = onCylBarrel ? Math.max(0, x - 22) : (onFortWall ? Math.min(w - 1, x + 12) : x);
+          const srcY = onCylBarrel ? Math.min(h - 1, y + 14) : y;
+          const idx = axis === "x"
+            ? Math.min(count - 1, Math.floor(((srcX + 0.5) / w) * count))
+            : Math.min(count - 1, Math.floor(((srcY + 0.5) / h) * count));
+          const gray = idx ^ (idx >> 1);
+          const on = Boolean((gray >> shift) & 1) !== invert;
+          lift = on ? 115 : 0;
+        }
+        out.rgba[off] = Math.min(255, baseR + Math.round(lift * (isYellow ? 1.0 : 0.35)));
+        out.rgba[off + 1] = Math.min(255, baseG + lift);
+        out.rgba[off + 2] = Math.min(255, baseB + Math.round(lift * (isYellow ? 0.35 : 1.0)));
+      }
+    }
+    return out;
+  };
+
+  const xPairs = [];
+  for (let bit = 1; bit < xBits; bit++) {
+    xPairs.push([renderBitFrame("x", xBits, bit, false), renderBitFrame("x", xBits, bit, true)]);
+  }
+  const yPairs = [];
+  for (let bit = 1; bit < yBits; bit++) {
+    yPairs.push([renderBitFrame("y", yBits, bit, false), renderBitFrame("y", yBits, bit, true)]);
+  }
+
+  for (const sens of ["low", "balanced", "high"]) {
+    const res = scan3dTerrainCutoutsFromFrames(empty, dark, {
+      physicalSize: { width: 59.2, height: 31.9, unit: "in" },
+      grayCodeData: { xBits, yBits, xPairs, yPairs },
+      paddingMm: 0,
+      sensitivity: sens,
+    });
+    assert.equal(res.meta.grayCodeUsed, true);
+    assert.equal(res.regions.length, 2, `Expected exact 2 objects (cylinder + hollow fortress, zero seam/shadow) on '${sens}', got ${res.regions.length}`);
+    const cyl = res.regions.find(r => r.boundsNorm[0] > 0.55);
+    const fort = res.regions.find(r => r.boundsNorm[0] < 0.3);
+    assert.ok(cyl && fort, `Both cylinder and fortress must be detected on '${sens}'`);
+    assert.equal(pointInPoly([174 / w, 80 / h], cyl.outer), true, `Table-matched left chrome wall must be masked via Gray Code on '${sens}'`);
+    assert.equal(pointInPoly([228 / w, 80 / h], cyl.outer), false, `Cast shadow right of cylinder must NOT be masked on '${sens}'`);
+    assert.ok(fort.holes.length >= 1, `Hollow fortress flat-table courtyard must remain OPEN on '${sens}'`);
+    assert.equal(pointInPoly([56 / w, 68 / h], fort.holes[0]), true, `Courtyard center must be inside interior hole on '${sens}'`);
+  }
+});
