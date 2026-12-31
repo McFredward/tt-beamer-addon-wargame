@@ -51,6 +51,16 @@ TableTop Beamer tracks the `main` branch and notifies you automatically whenever
 - **Battlemap Library &amp; Online Discovery:** Static images, looping MP4/WEBM videos, `.zip` packs, `.dd2vtt` / `.uvtt` imports, map version management, built-in search for **Dyson Logos**, **Dice Grimorium**, **Lemmy Battlemaps**, and custom JSON / GitHub catalogs, plus direct browser shortcuts to `r/battlemaps` and `r/animatedbattlemaps` (drag &amp; drop or paste an image URL straight into the Library).
 - **Optional local GPU AI (`Settings → AI`):** Opt-in and runs locally on your PC (10+ GB VRAM GPU recommended). Generate new top-down battlemaps, paint inpainting edits as new versions (`FLUX.2 Klein`, `Qwen-Image-Edit`), or animate static battlemaps into seamless loops (`Wan 2.2`, `LTX-Video`). Downloaded AI model weights are cleaned up automatically if you uninstall this add-on while preserving your battlemap library and alignment profiles.
 
+<p align="center">
+  <img
+    src="https://raw.githubusercontent.com/McFredward/tt-beamer-addon-wargame/main/readme-assets/rpg-3d-terrain-scan.gif"
+    width="560"
+    alt="One-shot structured-light 3D terrain scan projecting Gray-Code stripes across physical 3D objects on a table and automatically creating editable black cutout masks"
+  />
+  <br />
+  <sub><strong>Automatic 3D Terrain Scan</strong><br />One-shot structured-light scan masks out physical 3D objects automatically and creates editable cutouts</sub>
+</p>
+
 <table>
   <tr>
     <td align="center" width="50%">
