@@ -1,14 +1,17 @@
-// Interactive DM Battlemap Zoom & Pan Navigator (Sidebar Overview Minimap + Floating Stage PiP).
-// Shows the full rotated battlemap with a crisp dimmed scrim outside the active viewport,
-// interactive draggable & corner-resizable viewfinder rectangle, optional LIVE vs PREVIEW
-// dual-box display when Live-on-Output is paused, and wheel/double-click zoom.
+// Interactive DM Battlemap Zoom Navigator (Sidebar Overview Minimap).
+// Shows the full rotated battlemap with a crisp dimmed scrim outside the active calibrated
+// table shape (rectangle, round, oval, or custom calibrated polygon), draggable & corner-resizable
+// viewfinder, optional LIVE vs NEXT dual-outline display when Live on /output/ is OFF, and wheel/dblclick zoom.
 
 import {
   computeBattlemapViewportTransform,
+  hasCustomTableShape,
+  isPointInsideTableShapeInRect,
   MAX_BATTLEMAP_ZOOM,
   MIN_BATTLEMAP_ZOOM,
   panViewportByMinimapDelta,
   resizeViewportFromMinimapCorner,
+  traceTableShapeInRect,
   viewportsDiffer,
   zoomViewportAroundMinimapPoint,
 } from "./domain/battlemap-viewport.js";
@@ -91,16 +94,16 @@ export function createInteractiveMinimapCanvas({
   getCommittedViewport,
   getEditingViewport,
   getTableAspect,
+  getTableShape,
   onViewportChange,
   onViewportCommit,
-  compact = false,
 } = {}) {
   const wrap = document.createElement("div");
-  wrap.className = compact ? "platform-zoom-minimap-wrap is-compact" : "platform-zoom-minimap-wrap";
+  wrap.className = "platform-zoom-minimap-wrap";
 
   const canvas = document.createElement("canvas");
   canvas.className = "platform-zoom-minimap-canvas";
-  canvas.setAttribute("aria-label", "Battlemap zoom overview — drag to pan, drag corners to resize");
+  canvas.setAttribute("aria-label", "Battlemap zoom overview — drag to move, drag corners to resize");
   wrap.append(canvas);
 
   let dragState = null; // { mode: "pan" | "nw" | "ne" | "sw" | "se", pointerId, startU, startV, startVp, currentVp }
@@ -120,12 +123,15 @@ export function createInteractiveMinimapCanvas({
     const srcH = media?.height || (swapped ? tableW * 100 : tableH * 100);
     const rotSrcW = swapped ? srcH : srcW;
     const rotSrcH = swapped ? srcW : srcH;
-    const mapAspect = Math.max(0.75, Math.min(2.4, rotSrcW / Math.max(1, rotSrcH)));
+    const mapAspect = bm.fit === "stretch" || !bm.fit
+      ? Math.max(0.75, Math.min(2.4, tableW / Math.max(1, tableH)))
+      : Math.max(0.75, Math.min(2.4, rotSrcW / Math.max(1, rotSrcH)));
     return {
       bm,
       media,
       rotDeg,
       mapAspect,
+      tableShape: getTableShape?.() || null,
       geomArgs: {
         srcW,
         srcH,
@@ -137,7 +143,7 @@ export function createInteractiveMinimapCanvas({
     };
   }
 
-  function hitTest(u, v, box, cssW, cssH, isTouch) {
+  function hitTest(u, v, box, tableShape, cssW, cssH, isTouch) {
     const handleHitX = (isTouch ? 18 : 11) / Math.max(40, cssW);
     const handleHitY = (isTouch ? 18 : 11) / Math.max(40, cssH);
     const corners = {
@@ -152,7 +158,7 @@ export function createInteractiveMinimapCanvas({
         return key;
       }
     }
-    if (u >= box.x && u <= box.x + box.w && v >= box.y && v <= box.y + box.h) {
+    if (isPointInsideTableShapeInRect(u, v, box, tableShape)) {
       return "pan";
     }
     return "jump";
@@ -169,15 +175,13 @@ export function createInteractiveMinimapCanvas({
     rafId = 0;
     const info = computeGeom();
     if (!info) return;
-    const { media, rotDeg, mapAspect, geomArgs } = info;
+    const { media, rotDeg, mapAspect, tableShape, geomArgs } = info;
     const committed = getCommittedViewport?.();
     const editing = dragState?.currentVp || getEditingViewport?.() || committed;
     if (!editing) return;
 
-    const cssW = Math.max(120, Math.round(wrap.clientWidth || (compact ? 216 : 290)));
-    const maxH = compact ? 136 : 196;
-    const minH = compact ? 84 : 112;
-    const cssH = Math.max(minH, Math.min(maxH, Math.round(cssW / mapAspect)));
+    const cssW = Math.max(120, Math.round(wrap.clientWidth || 290));
+    const cssH = Math.max(112, Math.min(196, Math.round(cssW / mapAspect)));
     const dpr = Math.min(2, window.devicePixelRatio || 1);
     const pxW = Math.round(cssW * dpr);
     const pxH = Math.round(cssH * dpr);
@@ -206,19 +210,20 @@ export function createInteractiveMinimapCanvas({
     const by = box.y * cssH;
     const bw = Math.max(6, box.w * cssW);
     const bh = Math.max(6, box.h * cssH);
+    const customShape = hasCustomTableShape(tableShape);
 
-    // 2. Dim outside of the active editing region so zoomed area pops clearly
-    if (editTr.isZoomed || editTr.canPan) {
+    // 2. Dim outside of the active calibrated table shape so the projected footprint pops clearly
+    if (editTr.isZoomed || editTr.canPan || customShape) {
       ctx.save();
       ctx.fillStyle = "rgba(4, 8, 16, 0.62)";
       ctx.beginPath();
       ctx.rect(0, 0, cssW, cssH);
-      ctx.rect(bx, by, bw, bh);
+      traceTableShapeInRect(ctx, bx, by, bw, bh, tableShape);
       ctx.fill("evenodd");
       ctx.restore();
     }
 
-    // 3. If Live on /output/ is OFF and editing differs from committed, show LIVE projector footprint in amber!
+    // 3. If Live on /output/ is OFF and editing differs from committed, show LIVE projector footprint in amber
     const isStagedDiff = editing.liveOutput === false && committed && viewportsDiffer(committed, editing);
     if (isStagedDiff) {
       const liveTr = computeBattlemapViewportTransform({
@@ -236,19 +241,30 @@ export function createInteractiveMinimapCanvas({
       ctx.strokeStyle = "#f59e0b";
       ctx.lineWidth = 1.8;
       ctx.setLineDash([5, 4]);
-      ctx.strokeRect(lx + 0.5, ly + 0.5, Math.max(2, lw - 1), Math.max(2, lh - 1));
+      ctx.beginPath();
+      traceTableShapeInRect(ctx, lx + 0.5, ly + 0.5, Math.max(2, lw - 1), Math.max(2, lh - 1), tableShape);
+      ctx.stroke();
       ctx.restore();
       drawLabeledPill(ctx, `LIVE ${liveTr.zoom.toFixed(1)}×`, lx + 3, ly + 3, "rgba(245, 158, 11, 0.92)", "#0b0d10", cssW);
     }
 
-    // 4. Editing / active viewfinder rectangle
+    // 4. Active calibrated table-shape outline + subtle bounding-box guides for custom shapes
     const strokeCol = dragState ? "#22d3ee" : (isStagedDiff ? "#38bdf8" : "#2dd4bf");
     ctx.save();
+    if (customShape) {
+      ctx.strokeStyle = "rgba(148, 163, 184, 0.34)";
+      ctx.lineWidth = 1;
+      ctx.setLineDash([3, 3]);
+      ctx.strokeRect(bx + 0.5, by + 0.5, Math.max(2, bw - 1), Math.max(2, bh - 1));
+      ctx.setLineDash([]);
+    }
     ctx.strokeStyle = strokeCol;
     ctx.lineWidth = 2;
-    ctx.strokeRect(bx + 1, by + 1, Math.max(2, bw - 2), Math.max(2, bh - 2));
+    ctx.beginPath();
+    traceTableShapeInRect(ctx, bx + 1, by + 1, Math.max(2, bw - 2), Math.max(2, bh - 2), tableShape);
+    ctx.stroke();
 
-    // Subtle rule-of-thirds / center crosshair when zoomed in
+    // Subtle center crosshair when zoomed in
     if (editTr.isZoomed && bw >= 32 && bh >= 24) {
       const cx = bx + bw * 0.5;
       const cy = by + bh * 0.5;
@@ -263,7 +279,7 @@ export function createInteractiveMinimapCanvas({
     }
 
     // 4 tactile corner resize handles
-    const hr = compact ? 4.2 : 4.8;
+    const hr = 4.8;
     const corners = [
       [bx, by],
       [bx + bw, by],
@@ -284,7 +300,6 @@ export function createInteractiveMinimapCanvas({
     }
     ctx.restore();
 
-    // Zoom badge inside active box
     const badgeLabel = isStagedDiff
       ? `NEXT ${editTr.zoom.toFixed(1)}×`
       : (editTr.isZoomed ? `${editTr.zoom.toFixed(1)}×` : "1.0× FULL");
@@ -334,12 +349,11 @@ export function createInteractiveMinimapCanvas({
       panY: editing.panY,
     });
     const isTouch = ev.pointerType === "touch" || ev.pointerType === "pen";
-    const hit = hitTest(pos.u, pos.v, curTr.box, pos.rect.width, pos.rect.height, isTouch);
+    const hit = hitTest(pos.u, pos.v, curTr.box, info.tableShape, pos.rect.width, pos.rect.height, isTouch);
 
     let startVp = { ...editing, zoom: curTr.zoom, panX: curTr.panX, panY: curTr.panY };
     let mode = hit;
     if (hit === "jump") {
-      // Clicking outside the box immediately centers the viewfinder there and continues panning smoothly!
       const jumped = computeBattlemapViewportTransform({
         ...info.geomArgs,
         zoom: startVp.zoom,
@@ -378,7 +392,7 @@ export function createInteractiveMinimapCanvas({
           panX: editing.panX,
           panY: editing.panY,
         });
-        const nextHover = hitTest(pos.u, pos.v, curTr.box, pos.rect.width, pos.rect.height, false);
+        const nextHover = hitTest(pos.u, pos.v, curTr.box, info.tableShape, pos.rect.width, pos.rect.height, false);
         if (nextHover !== hoverMode) {
           hoverMode = nextHover;
           canvas.style.cursor = cursorForMode(hoverMode);

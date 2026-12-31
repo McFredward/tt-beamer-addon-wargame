@@ -6,11 +6,16 @@ import assert from "node:assert/strict";
 
 import {
   computeBattlemapViewportTransform,
+  computeFullMapStageLayout,
+  hasCustomTableShape,
+  isPointInsideTableShapeInRect,
+  mapPointToTablePoint,
   normalizeBattlemapViewport,
   panViewportByMinimapDelta,
   panViewportByStageDelta,
   resizeViewportFromMinimapCorner,
   resolveBattlemapViewportForMap,
+  tablePointToMapPoint,
   viewportsDiffer,
   zoomViewportAroundMinimapPoint,
   zoomViewportAroundStagePoint,
@@ -115,9 +120,55 @@ test("resolveBattlemapViewportForMap resets on map switch while keeping liveOutp
   assert.equal(viewportsDiffer(same, { ...same, panX: 0.25 }), true);
   assert.equal(viewportsDiffer(same, { ...same }), false);
 
-  const saved = normalizeBattlemapSettings({ fit: "cover", rotationDeg: 90, brightness: 0.85, zoom: 2.75, panX: 0.31, panY: 0.64, liveOutput: false });
+  const saved = normalizeBattlemapSettings({ fit: "cover", rotationDeg: 90, brightness: 0.85, zoom: 2.75, panX: 0.31, panY: 0.64, liveOutput: false, overlayAnchor: "map" });
   assert.equal(saved.zoom, 2.75);
   assert.equal(saved.panX, 0.31);
   assert.equal(saved.panY, 0.64);
   assert.equal(saved.liveOutput, false);
+  assert.equal(saved.overlayAnchor, "map");
+});
+
+test("calibrated table shape hit-testing, full-map stage layout, and table <-> map overlay coordinate transforms", () => {
+  // Custom diamond/octagon calibrated table contour inside [0..1]x[0..1]
+  const diamondShape = {
+    fitMode: "table-shape",
+    contour: [[0.5, 0], [1, 0.5], [0.5, 1], [0, 0.5]],
+  };
+  assert.equal(hasCustomTableShape(diamondShape), true);
+  assert.equal(hasCustomTableShape({ fitMode: "rect", contour: diamondShape.contour }), false);
+
+  const box = { x: 0.2, y: 0.2, w: 0.4, h: 0.4 };
+  assert.equal(isPointInsideTableShapeInRect(0.4, 0.4, box, diamondShape), true, "Center must be inside diamond");
+  assert.equal(isPointInsideTableShapeInRect(0.22, 0.22, box, diamondShape), false, "Corner outside diamond must not hit");
+  assert.equal(isPointInsideTableShapeInRect(0.22, 0.22, box, null), true, "Corner inside rectangle hits when rectangular");
+
+  // Full-map stage layout preserves exact table aspect ratio for winRectPx under cover fit
+  const layout = computeFullMapStageLayout({
+    srcW: 3000,
+    srcH: 3000,
+    canvasW: 1600,
+    canvasH: 900,
+    fit: "cover",
+    rotationDeg: 0,
+    zoom: 2,
+    panX: 0.35,
+    panY: 0.6,
+  });
+  const winAspect = layout.winRectPx.w / layout.winRectPx.h;
+  assert.ok(Math.abs(winAspect - (1600 / 900)) < 0.01, `expected table aspect 1.778, got ${winAspect}`);
+  assert.equal(layout.mapRectPx.w, 900, "Square map contained in 1600x900 stage must be 900x900");
+  assert.equal(layout.mapRectPx.h, 900);
+
+  // Round-trip table <-> map coordinate mapping
+  const tr = layout.tr;
+  const mapPt = tablePointToMapPoint([0.5, 0.5], tr);
+  assert.ok(Math.abs(mapPt[0] - 0.35) < 0.002, `table center should map to panX=0.35, got ${mapPt[0]}`);
+  assert.ok(Math.abs(mapPt[1] - 0.6) < 0.002, `table center should map to panY=0.60, got ${mapPt[1]}`);
+  const back = mapPointToTablePoint(mapPt, tr);
+  assert.ok(Math.abs(back[0] - 0.5) < 1e-4 && Math.abs(back[1] - 0.5) < 1e-4);
+
+  // overlayAnchor carries across map switches
+  const prevMap = { src: "/config/battlemaps/a.png", zoom: 3, panX: 0.3, panY: 0.4, liveOutput: true, overlayAnchor: "map" };
+  const sw = resolveBattlemapViewportForMap(prevMap, { src: "/config/battlemaps/b.png" });
+  assert.equal(sw.overlayAnchor, "map");
 });

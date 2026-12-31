@@ -36,13 +36,21 @@ import {
 } from "../../../src/app/runtime/render/runtime-fx-shader-engine.js";
 import {
   computeBattlemapViewportTransform,
+  computeFullMapStageLayout,
+  hasCustomTableShape,
   resolveBattlemapViewportForMap,
+  traceTableShapeInRect,
+  viewportsDiffer,
 } from "./domain/battlemap-viewport.js";
 
 let snapshot = null;
 let clientRole = "player-a";
 let localBattlemapViewport = null; // Dashboard-only staged/preview viewport when liveOutput is OFF
 let localBattlemapPreviewForceVisible = false; // Show staged map over live camera while DM frames next region
+let stageFullMapMode = false; // Dashboard-only: show full battlemap on main stage with live camera inside calibrated table shape
+let stageFullMapHoverMode = null; // "pan" | "nw" | "ne" | "sw" | "se" | null
+let stageFullMapDragging = false;
+let lastOverlayStageRectNorm = { x: 0, y: 0, w: 1, h: 1 };
 let previewRuler = null; // local drag-in-progress ruler before mouseup
 let previewStamp = null; // local drag-in-progress cone/beam stamp before mouseup
 let scaleCalibrationBox = false; // shows exact 12"x12" (or 30x30cm) calibration square when toggled
@@ -288,40 +296,259 @@ function getEffectiveBattlemapViewport(output = false) {
   return resolveBattlemapViewportForMap(snapshot?.boardState?.battlemapViewport, bm);
 }
 
-function drawBattlemapRawToContext(c, width, height, { alpha = 1, applyBrightness = true, output = false } = {}) {
+function resolveActiveBattlemapFrame(bm) {
+  if (!bm?.src) return null;
+  const media = ensureBattlemapMedia(bm);
+  if (!media) return null;
+  if (media.mediaType === "video") {
+    return resolveBattlemapVideoFrame(media, bm.playing !== false);
+  }
+  if (!media.el || !(media.el.naturalWidth > 0 && media.el.naturalHeight > 0)) return null;
+  return {
+    primary: media.el,
+    secondary: null,
+    secondaryAlpha: 0,
+    srcW: media.el.naturalWidth,
+    srcH: media.el.naturalHeight,
+  };
+}
+
+function drawFullBattlemapIntoRect(c, frame, rx, ry, rw, rh, rotDeg, { alpha = 1, brightness = 1 } = {}) {
+  if (!frame?.primary || rw <= 0 || rh <= 0) return;
+  const swapped = rotDeg === 90 || rotDeg === 270;
+  const uDrawW = swapped ? rh : rw;
+  const uDrawH = swapped ? rw : rh;
+  c.save();
+  c.globalAlpha = alpha;
+  if (brightness > 1.01) {
+    c.filter = `brightness(${brightness.toFixed(2)})`;
+  }
+  c.translate(rx + rw * 0.5, ry + rh * 0.5);
+  if (rotDeg) c.rotate((rotDeg * Math.PI) / 180);
+  c.drawImage(frame.primary, -uDrawW * 0.5, -uDrawH * 0.5, uDrawW, uDrawH);
+  if (frame.secondary && frame.secondaryAlpha > 0.01) {
+    c.globalAlpha = alpha * frame.secondaryAlpha;
+    c.drawImage(frame.secondary, -uDrawW * 0.5, -uDrawH * 0.5, uDrawW, uDrawH);
+  }
+  c.restore();
+  if (brightness < 0.99) {
+    c.save();
+    c.fillStyle = `rgba(0, 0, 0, ${((1 - brightness) * alpha).toFixed(3)})`;
+    c.fillRect(rx, ry, rw, rh);
+    c.restore();
+  }
+}
+
+function computeStageFullMapLayoutForSize(width, height, vpOverride = null) {
+  const bm = snapshot?.battlemap;
+  if (!bm?.src || !(width > 0 && height > 0)) return null;
+  const frame = resolveActiveBattlemapFrame(bm);
+  const rotDeg = [0, 90, 180, 270].includes(Number(bm.rotationDeg)) ? Number(bm.rotationDeg) : 0;
+  const swapped = rotDeg === 90 || rotDeg === 270;
+  const srcW = frame?.srcW || (swapped ? height : width);
+  const srcH = frame?.srcH || (swapped ? width : height);
+  const vp = vpOverride || getEffectiveBattlemapViewport(false);
+  return {
+    bm,
+    frame,
+    vp,
+    rotDeg,
+    ...computeFullMapStageLayout({
+      srcW,
+      srcH,
+      canvasW: width,
+      canvasH: height,
+      fit: bm.fit || "stretch",
+      rotationDeg: rotDeg,
+      zoom: vp.zoom,
+      panX: vp.panX,
+      panY: vp.panY,
+    }),
+  };
+}
+
+function drawStageLabeledPill(c, text, x, y, bg, fg, maxRight) {
+  c.save();
+  c.font = "700 11px ui-sans-serif, system-ui, -apple-system, sans-serif";
+  const padX = 7;
+  const h = 19;
+  const tw = Math.ceil(c.measureText(text).width) + padX * 2;
+  const px = Math.max(6, Math.min(maxRight - tw - 6, x));
+  const py = Math.max(6, y);
+  c.fillStyle = bg;
+  c.beginPath();
+  if (typeof c.roundRect === "function") c.roundRect(px, py, tw, h, 5);
+  else c.rect(px, py, tw, h);
+  c.fill();
+  c.fillStyle = fg;
+  c.textBaseline = "middle";
+  c.fillText(text, px + padX, py + h * 0.5 + 0.5);
+  c.restore();
+}
+
+function drawFullMapStageBackdrop(c, width, height) {
+  const layout = computeStageFullMapLayoutForSize(width, height);
+  if (!layout || !layout.frame) return null;
+
+  const { bm, frame, vp: editVp, rotDeg, mapRectPx, winRectPx } = layout;
+  const committedVp = resolveBattlemapViewportForMap(snapshot?.boardState?.battlemapViewport, bm);
+  const isStagedDiff = editVp.liveOutput === false && viewportsDiffer(committedVp, editVp);
+  const liveLayout = isStagedDiff ? computeStageFullMapLayoutForSize(width, height, committedVp) : null;
+  const tableShape = snapshot?.config?.surface?.tableShape ?? null;
+  const brightness = Number.isFinite(Number(bm.brightness)) ? Math.max(0.15, Math.min(1.35, Number(bm.brightness))) : 0.78;
+
+  // 1. Opaque studio dark backdrop + full post-rotation battlemap
+  c.save();
+  c.fillStyle = "#050811";
+  c.fillRect(0, 0, width, height);
+  drawFullBattlemapIntoRect(c, frame, mapRectPx.x, mapRectPx.y, mapRectPx.w, mapRectPx.h, rotDeg, {
+    alpha: 1,
+    brightness: Math.max(0.75, brightness),
+  });
+  c.restore();
+
+  // 2. Dim outside the active calibrated table shape so the visible tabletop footprint pops cleanly
+  c.save();
+  c.fillStyle = "rgba(4, 8, 16, 0.64)";
+  c.beginPath();
+  c.rect(0, 0, width, height);
+  traceTableShapeInRect(c, winRectPx.x, winRectPx.y, winRectPx.w, winRectPx.h, tableShape);
+  c.fill("evenodd");
+  c.restore();
+
+  // 3. Inside the active (or live committed) calibrated table shape: composite live overhead camera
+  //    feed if connected & enabled (matching normal Wargame Dashboard view!), plus optional map blend!
+  const liveCamEl = typeof document !== "undefined" ? document.getElementById("dashboard-live-camera-canvas") : null;
+  const liveCamActive = Boolean(
+    liveCamEl &&
+    !liveCamEl.hidden &&
+    liveCamEl.style.display !== "none" &&
+    liveCamEl.width > 0 &&
+    liveCamEl.height > 0,
+  );
+  const rawDashAlpha = Number(snapshot?.config?.surface?.dashboardBattlemapOpacity);
+  const dashAlpha = Number.isFinite(rawDashAlpha) ? Math.max(0, Math.min(1, rawDashAlpha)) : 0;
+
+  if (liveCamActive) {
+    if (!isStagedDiff) {
+      c.save();
+      c.beginPath();
+      traceTableShapeInRect(c, winRectPx.x, winRectPx.y, winRectPx.w, winRectPx.h, tableShape);
+      c.clip();
+      c.drawImage(liveCamEl, 0, 0, liveCamEl.width, liveCamEl.height, winRectPx.x, winRectPx.y, winRectPx.w, winRectPx.h);
+      if (dashAlpha > 0.005) {
+        drawFullBattlemapIntoRect(c, frame, mapRectPx.x, mapRectPx.y, mapRectPx.w, mapRectPx.h, rotDeg, {
+          alpha: dashAlpha,
+          brightness,
+        });
+      }
+      c.restore();
+    } else if (liveLayout) {
+      // When Live on /output/ is paused and DM moved NEXT elsewhere: show live camera faintly inside
+      // the amber LIVE footprint while keeping the bright digital battlemap inside the cyan NEXT shape!
+      const lw = liveLayout.winRectPx;
+      c.save();
+      c.beginPath();
+      traceTableShapeInRect(c, lw.x, lw.y, lw.w, lw.h, tableShape);
+      c.clip();
+      c.globalAlpha = 0.72;
+      c.drawImage(liveCamEl, 0, 0, liveCamEl.width, liveCamEl.height, lw.x, lw.y, lw.w, lw.h);
+      c.restore();
+    }
+  }
+
+  return { layout, liveLayout, isStagedDiff, tableShape };
+}
+
+function drawFullMapStageChrome(c, width, height, info) {
+  if (!info?.layout) return;
+  const { layout, liveLayout, isStagedDiff, tableShape } = info;
+  const { winRectPx: w, tr: editTr, vp: editVp } = layout;
+  const customShape = hasCustomTableShape(tableShape);
+
+  // 1. Optional amber dashed LIVE footprint when Live on /output/ is paused & staged differs
+  if (isStagedDiff && liveLayout) {
+    const lw = liveLayout.winRectPx;
+    c.save();
+    c.strokeStyle = "#f59e0b";
+    c.lineWidth = 2.4;
+    c.setLineDash([8, 6]);
+    c.beginPath();
+    traceTableShapeInRect(c, lw.x + 1, lw.y + 1, Math.max(4, lw.w - 2), Math.max(4, lw.h - 2), tableShape);
+    c.stroke();
+    c.restore();
+    drawStageLabeledPill(c, `LIVE ${liveLayout.tr.zoom.toFixed(1)}×`, lw.x + 6, lw.y + 6, "rgba(245, 158, 11, 0.94)", "#0b0d10", width);
+  }
+
+  // 2. Active calibrated table-shape frame + corner resize handles
+  const strokeCol = stageFullMapDragging ? "#22d3ee" : (isStagedDiff ? "#38bdf8" : "#2dd4bf");
+  c.save();
+  if (customShape) {
+    c.strokeStyle = "rgba(148, 163, 184, 0.36)";
+    c.lineWidth = 1.2;
+    c.setLineDash([5, 5]);
+    c.strokeRect(w.x + 0.5, w.y + 0.5, Math.max(4, w.w - 1), Math.max(4, w.h - 1));
+    c.setLineDash([]);
+  }
+  c.strokeStyle = strokeCol;
+  c.lineWidth = 2.6;
+  c.beginPath();
+  traceTableShapeInRect(c, w.x + 1, w.y + 1, Math.max(4, w.w - 2), Math.max(4, w.h - 2), tableShape);
+  c.stroke();
+
+  const hr = 6.5;
+  const handleKeys = ["nw", "ne", "sw", "se"];
+  const corners = [
+    [w.x, w.y],
+    [w.x + w.w, w.y],
+    [w.x, w.y + w.h],
+    [w.x + w.w, w.y + w.h],
+  ];
+  for (let i = 0; i < corners.length; i++) {
+    const hx = Math.max(hr + 2, Math.min(width - hr - 2, corners[i][0]));
+    const hy = Math.max(hr + 2, Math.min(height - hr - 2, corners[i][1]));
+    const isHot = stageFullMapHoverMode === handleKeys[i];
+    c.fillStyle = isHot ? "#ffffff" : strokeCol;
+    c.strokeStyle = "#060912";
+    c.lineWidth = 1.8;
+    c.beginPath();
+    c.rect(hx - hr, hy - hr, hr * 2, hr * 2);
+    c.fill();
+    c.stroke();
+  }
+  c.restore();
+
+  const badgeText = isStagedDiff
+    ? `NEXT ${editTr.zoom.toFixed(1)}×`
+    : (editTr.isZoomed ? `${editTr.zoom.toFixed(1)}× · ${editVp.liveOutput === false ? "PAUSED" : "LIVE"}` : "1.0× FULL TABLE");
+  const badgeY = (w.y + w.h > height - 30) ? Math.max(8, w.y + 8) : Math.min(height - 26, w.y + w.h - 26);
+  drawStageLabeledPill(
+    c,
+    badgeText,
+    w.x + 8,
+    badgeY,
+    isStagedDiff ? "rgba(56, 189, 248, 0.94)" : "rgba(15, 23, 42, 0.88)",
+    isStagedDiff ? "#06101c" : "#f8fafc",
+    width,
+  );
+}
+
+function drawBattlemapRawToContext(c, width, height, { alpha = 1, applyBrightness = true, output = false, forceFullMap = false } = {}) {
   const bm = snapshot?.battlemap;
   if (!bm?.src) return false;
-  const media = ensureBattlemapMedia(bm);
-  if (!media) return false;
+  const frame = resolveActiveBattlemapFrame(bm);
+  if (!frame) return false;
 
-  let primary = media.el;
-  let secondary = null;
-  let secondaryAlpha = 0;
-  let srcW = 0;
-  let srcH = 0;
-
-  if (media.mediaType === "video") {
-    const frame = resolveBattlemapVideoFrame(media, bm.playing !== false);
-    if (!frame) return false;
-    primary = frame.primary;
-    secondary = frame.secondary;
-    secondaryAlpha = frame.secondaryAlpha;
-    srcW = frame.srcW;
-    srcH = frame.srcH;
-  } else {
-    if (!primary) return false;
-    srcW = primary.naturalWidth;
-    srcH = primary.naturalHeight;
-  }
-  if (!(srcW > 0 && srcH > 0)) return false;
-
-  const vp = getEffectiveBattlemapViewport(output);
+  const { primary, secondary, secondaryAlpha, srcW, srcH } = frame;
+  const vp = forceFullMap
+    ? { zoom: 1, panX: 0.5, panY: 0.5 }
+    : getEffectiveBattlemapViewport(output);
   const tr = computeBattlemapViewportTransform({
     srcW,
     srcH,
     canvasW: width,
     canvasH: height,
-    fit: bm.fit,
+    fit: forceFullMap ? "stretch" : bm.fit,
     rotationDeg: bm.rotationDeg,
     zoom: vp.zoom,
     panX: vp.panX,
@@ -715,7 +942,7 @@ function buildFogMaskCacheKey(ops, width, height, softEdge, blurPx, maskScale) {
   return key;
 }
 
-function drawFogOfWar(c, width, height, output, now = performance.now()) {
+function drawFogOfWar(c, width, height, output, now = performance.now(), { inMapSpace = false } = {}) {
   const fog = snapshot?.fogOfWar;
   if (!fog?.enabled && !previewFogOp) return;
   if (typeof document === "undefined") return;
@@ -825,7 +1052,9 @@ function drawFogOfWar(c, width, height, output, now = performance.now()) {
     const dmVp = getEffectiveBattlemapViewport(false);
     const isStaticBm = bm?.src && bm?.mediaType !== "video" && battlemapMedia?.el?.naturalWidth > 0;
     if (isStaticBm) {
-      const dmKey = `${bm.src}|${bm.rotationDeg ?? 0}|${bm.fit ?? "stretch"}|${dmVp.zoom}|${dmVp.panX}|${dmVp.panY}|${fw}x${fh}`;
+      const dmKey = inMapSpace
+        ? `${bm.src}|${bm.rotationDeg ?? 0}|full|${fw}x${fh}`
+        : `${bm.src}|${bm.rotationDeg ?? 0}|${bm.fit ?? "stretch"}|${dmVp.zoom}|${dmVp.panX}|${dmVp.panY}|${fw}x${fh}`;
       if (!dmPeekCacheOffscreen) dmPeekCacheOffscreen = document.createElement("canvas");
       if (dmKey !== cachedDmPeekKey || dmPeekCacheOffscreen.width !== fw || dmPeekCacheOffscreen.height !== fh) {
         dmPeekCacheOffscreen.width = fw;
@@ -834,7 +1063,7 @@ function drawFogOfWar(c, width, height, output, now = performance.now()) {
         if (dc) {
           dc.fillStyle = "#020617";
           dc.fillRect(0, 0, fw, fh);
-          drawBattlemapRawToContext(dc, fw, fh, { alpha: 1.0, applyBrightness: false, output: false });
+          drawBattlemapRawToContext(dc, fw, fh, { alpha: 1.0, applyBrightness: false, output: false, forceFullMap: inMapSpace });
           dc.fillStyle = "rgba(6, 12, 30, 0.36)";
           dc.fillRect(0, 0, fw, fh);
           cachedDmPeekKey = dmKey;
@@ -844,7 +1073,7 @@ function drawFogOfWar(c, width, height, output, now = performance.now()) {
     } else {
       fc.fillStyle = "#020617";
       fc.fillRect(0, 0, fw, fh);
-      drawBattlemapRawToContext(fc, fw, fh, { alpha: 1.0, applyBrightness: false, output: false });
+      drawBattlemapRawToContext(fc, fw, fh, { alpha: 1.0, applyBrightness: false, output: false, forceFullMap: inMapSpace });
       fc.fillStyle = "rgba(6, 12, 30, 0.36)";
       fc.fillRect(0, 0, fw, fh);
     }
@@ -3574,12 +3803,88 @@ function drawBoardPlatformOverlays(c, board, { boardId = null, width, height, no
   const masks = getOcclusionMasks();
   const smartClamp = snapshot.config?.occlusionOptions?.smartLabelClamping !== false;
   const pendingLabels = [];
+  const bm = snapshot?.battlemap;
+  const effectiveVp = getEffectiveBattlemapViewport(output);
+  const mapAnchorMode = Boolean(bm?.src && effectiveVp.overlayAnchor === "map");
 
-  // 1. Floor-plane platform content: Battlemap -> Grid -> Deployment -> Fog of War -> Tools -> Object Blackout
-  const hasBattlemap = drawBattlemapBackground(c, width, height, output);
+  // 1. Render battlemap backdrop (either Full-Map Stage Dashboard view OR standard zoomed viewport)
+  let fullMapInfo = null;
+  let ovX = 0;
+  let ovY = 0;
+  let ovScaleX = 1;
+  let ovScaleY = 1;
+  let ovInMapSpace = false;
+
+  if (!output && stageFullMapMode && bm?.src) {
+    fullMapInfo = drawFullMapStageBackdrop(c, width, height);
+    if (fullMapInfo?.layout) {
+      const targetRect = mapAnchorMode ? fullMapInfo.layout.mapRectPx : fullMapInfo.layout.winRectPx;
+      ovX = targetRect.x;
+      ovY = targetRect.y;
+      ovScaleX = targetRect.w / Math.max(1, width);
+      ovScaleY = targetRect.h / Math.max(1, height);
+      ovInMapSpace = mapAnchorMode;
+    } else {
+      drawBattlemapBackground(c, width, height, output);
+    }
+  } else {
+    drawBattlemapBackground(c, width, height, output);
+    if (mapAnchorMode) {
+      const frame = resolveActiveBattlemapFrame(bm);
+      const rotDeg = [0, 90, 180, 270].includes(Number(bm.rotationDeg)) ? Number(bm.rotationDeg) : 0;
+      const swapped = rotDeg === 90 || rotDeg === 270;
+      const srcW = frame?.srcW || (swapped ? height : width);
+      const srcH = frame?.srcH || (swapped ? width : height);
+      const tr = computeBattlemapViewportTransform({
+        srcW,
+        srcH,
+        canvasW: width,
+        canvasH: height,
+        fit: bm.fit,
+        rotationDeg: rotDeg,
+        zoom: effectiveVp.zoom,
+        panX: effectiveVp.panX,
+        panY: effectiveVp.panY,
+      });
+      ovX = tr.rawLeft;
+      ovY = tr.rawTop;
+      ovScaleX = tr.drawW / Math.max(1, width);
+      ovScaleY = tr.drawH / Math.max(1, height);
+      ovInMapSpace = true;
+    }
+  }
+
+  if (!output) {
+    lastOverlayStageRectNorm = {
+      x: ovX / Math.max(1, width),
+      y: ovY / Math.max(1, height),
+      w: ovScaleX,
+      h: ovScaleY,
+    };
+  }
+
+  const hasOvTransform = Math.abs(ovX) > 0.25 || Math.abs(ovY) > 0.25 || Math.abs(ovScaleX - 1) > 1e-4 || Math.abs(ovScaleY - 1) > 1e-4;
+  c.save();
+  if (hasOvTransform) {
+    // Clip table-anchored overlays inside Full-Map Stage view cleanly to the calibrated table shape!
+    if (fullMapInfo && !ovInMapSpace) {
+      const wRect = fullMapInfo.layout.winRectPx;
+      c.beginPath();
+      traceTableShapeInRect(c, wRect.x, wRect.y, wRect.w, wRect.h, fullMapInfo.tableShape);
+      c.clip();
+    } else if (fullMapInfo && ovInMapSpace) {
+      const mRect = fullMapInfo.layout.mapRectPx;
+      c.beginPath();
+      c.rect(mRect.x, mRect.y, mRect.w, mRect.h);
+      c.clip();
+    }
+    c.translate(ovX, ovY);
+    c.scale(ovScaleX, ovScaleY);
+  }
+
   drawGridOverlay(c, width, height, output);
   drawDeploymentOverlay(c, width, height, output, pendingLabels);
-  drawFogOfWar(c, width, height, output, now);
+  drawFogOfWar(c, width, height, output, now, { inMapSpace: ovInMapSpace });
   drawTeamScreenOverlay(c, width, height);
   drawFigureFloorZones(c, width, height);
   drawStatefulLayerRooms(c, matchedBoard, width, height, "floor", output, masks, pendingLabels);
@@ -3709,6 +4014,8 @@ function drawBoardPlatformOverlays(c, board, { boardId = null, width, height, no
   // 4b. Manual Physical Cutouts (pure #000000 blackout on /output/ over physical buildings/terrain!)
   drawManualCutouts(c, width, height, output);
 
+  c.restore();
+
   // 5. Scale Calibration reference box, standalone repeatable Measure Bar, & Dashboard Blind-Spot preview
   drawScaleCalibrationReference(c, width, height);
   if (scalePreview && (!scalePreview.boardId || scalePreview.boardId === activeId)) {
@@ -3716,12 +4023,16 @@ function drawBoardPlatformOverlays(c, board, { boardId = null, width, height, no
       || (snapshot?.config?.physicalSize ? snapshot.config.physicalSize.width / Math.max(1, snapshot.config.physicalSize.height) : 1.5);
     drawProjectedScaleMeasureBar(c, width, height, scalePreview, fallbackAspect);
   }
-  if (!output) {
+  if (!output && !fullMapInfo) {
     drawCameraBlindSpotsPreview(c, width, height, masks);
   }
 
-  // 6. Calibrated Table Shape Mask (clips /output/ cleanly to round/oval/polygonal table edge!)
-  applyTableShapeMaskAndGuide(c, width, height, output);
+  // 6. Full-Map Stage chrome (table-shape viewfinder + handles) OR calibrated table-shape mask/guide
+  if (fullMapInfo) {
+    drawFullMapStageChrome(c, width, height, fullMapInfo);
+  } else {
+    applyTableShapeMaskAndGuide(c, width, height, output);
+  }
 }
 
 // Render the EXACT currently projected tabletop overlays (objectives, rulers, stamps, rings, labels)
@@ -3818,12 +4129,131 @@ function renderProjectedBattlemapDataUrlAsync(width = 640, height = 360) {
   });
 }
 
+const FX_WARMUP_EFFECTS = Object.freeze(["fire", "blood", "ice", "water", "poison", "lightning", "lava", "smoke", "arcane", "snow"]);
+let fxWarmupStarted = false;
+let fxWarmupTimer = null;
+let fxWarmupPending = [];
+let fxWarmupAttempts = new Map();
+let fxWarmupDone = new Set();
+let fxWarmOutCanvas = null;
+let fxWarmMaskCanvas = null;
+
+function ensureFxWarmupCanvases() {
+  if (typeof document === "undefined") return null;
+  if (!fxWarmOutCanvas) {
+    fxWarmOutCanvas = document.createElement("canvas");
+    fxWarmOutCanvas.width = 16;
+    fxWarmOutCanvas.height = 16;
+  }
+  if (!fxWarmMaskCanvas) {
+    fxWarmMaskCanvas = document.createElement("canvas");
+    fxWarmMaskCanvas.width = 16;
+    fxWarmMaskCanvas.height = 16;
+    const mc = fxWarmMaskCanvas.getContext("2d");
+    if (mc) {
+      mc.fillStyle = "#000000";
+      mc.fillRect(0, 0, 16, 16);
+      mc.fillStyle = "#ffffff";
+      mc.beginPath();
+      mc.arc(8, 8, 6, 0, Math.PI * 2);
+      mc.fill();
+    }
+  }
+  return fxWarmOutCanvas.getContext("2d");
+}
+
+function scheduleNextFxWarmupTick(delayMs = 140) {
+  if (fxWarmupTimer !== null || !fxWarmupPending.length || typeof document === "undefined") return;
+  fxWarmupTimer = setTimeout(() => {
+    fxWarmupTimer = null;
+    const runSlice = () => {
+      if (!fxWarmupPending.length) return;
+      const eff = fxWarmupPending[0];
+      if (fxWarmupDone.has(eff)) {
+        fxWarmupPending.shift();
+        scheduleNextFxWarmupTick(40);
+        return;
+      }
+      const ctx = ensureFxWarmupCanvases();
+      if (!ctx) return;
+      let ok = false;
+      try {
+        // Non-blocking poll via KHR_parallel_shader_compile: returns false immediately if still
+        // compiling in background GPU threads; once linked, runs a tiny 16x16 draw + drawImage
+        // during idle time so ANGLE/D3D11 PSOs are 100% hot before the user ever clicks FX Brush!
+        ok = renderRealisticBrushShader(ctx, {
+          effect: eff,
+          width: 16,
+          height: 16,
+          maxDim: 16,
+          offsetX: 0,
+          offsetY: 0,
+          timeSec: 0.25,
+          intensity: 1.0,
+          brushPx: 12,
+          hardness: 0.5,
+          rgb1: [255, 110, 30],
+          rgb2: [253, 224, 71],
+          maskCanvas: fxWarmMaskCanvas,
+        });
+      } catch {
+        ok = false;
+      }
+      if (ok) {
+        fxWarmupDone.add(eff);
+        fxWarmupPending.shift();
+        scheduleNextFxWarmupTick(90);
+      } else {
+        const tries = (fxWarmupAttempts.get(eff) || 0) + 1;
+        fxWarmupAttempts.set(eff, tries);
+        fxWarmupPending.shift();
+        if (tries < 14) {
+          fxWarmupPending.push(eff);
+        }
+        scheduleNextFxWarmupTick(160);
+      }
+    };
+    if (typeof requestIdleCallback === "function") {
+      requestIdleCallback(runSlice, { timeout: 600 });
+    } else {
+      runSlice();
+    }
+  }, delayMs);
+}
+
+function scheduleIdleFxWarmup(priorityEffect = null) {
+  if (typeof document === "undefined") return;
+  if (!fxWarmupStarted) {
+    fxWarmupStarted = true;
+    fxWarmupPending = [...FX_WARMUP_EFFECTS];
+    const startKick = () => {
+      try { prewarmRealisticShader(); } catch {}
+      scheduleNextFxWarmupTick(180);
+    };
+    if (typeof requestIdleCallback === "function") {
+      requestIdleCallback(startKick, { timeout: 900 });
+    } else {
+      setTimeout(startKick, 220);
+    }
+  }
+  if (priorityEffect && typeof priorityEffect === "string" && !fxWarmupDone.has(priorityEffect)) {
+    const idx = fxWarmupPending.indexOf(priorityEffect);
+    if (idx > 0) fxWarmupPending.splice(idx, 1);
+    if (idx !== 0) fxWarmupPending.unshift(priorityEffect);
+    // Always defer off the synchronous click tick so button clicks respond in <0.2ms
+    setTimeout(() => {
+      try { prewarmRealisticShader(`brush:${priorityEffect}`); } catch {}
+      scheduleNextFxWarmupTick(50);
+    }, 0);
+  }
+}
+
 const api = {
   setSnapshot(next) {
     snapshot = next ?? null;
-    if (snapshot?.config?.enabled) {
-      // Pre-warm WebGL2 FX Brush shaders quietly in idle slices so the first stroke NEVER stutters!
-      prewarmRealisticShader();
+    if (snapshot?.config?.enabled || snapshot?.config?.features?.measuringTools || snapshot?.boardId === "wargame") {
+      // Pre-warm WebGL2 FX Brush shaders + D3D11/ANGLE PSOs quietly in idle slices so first clicks NEVER hitch!
+      scheduleIdleFxWarmup();
     }
     if (typeof window !== "undefined") {
       try {
@@ -3832,7 +4262,7 @@ const api = {
     }
   },
   prewarmFxShader(effect = null) {
-    prewarmRealisticShader(effect ? `brush:${effect}` : null);
+    scheduleIdleFxWarmup(effect || null);
   },
   renderProjectedBattlemapDataUrlAsync,
   getSnapshot() {
@@ -3875,6 +4305,26 @@ const api = {
   setLocalBattlemapViewport(vp, { forcePreviewVisible = false } = {}) {
     localBattlemapViewport = vp && typeof vp === "object" ? { ...vp } : null;
     localBattlemapPreviewForceVisible = Boolean(forcePreviewVisible);
+  },
+  setStageFullMapMode(enabled) {
+    stageFullMapMode = Boolean(enabled);
+    if (!stageFullMapMode) {
+      stageFullMapHoverMode = null;
+      stageFullMapDragging = false;
+    }
+  },
+  isStageFullMapMode() {
+    return stageFullMapMode;
+  },
+  setStageFullMapInteraction({ hoverMode = null, dragging = false } = {}) {
+    stageFullMapHoverMode = hoverMode;
+    stageFullMapDragging = Boolean(dragging);
+  },
+  getStageFullMapLayout(width = 1600, height = 900) {
+    return computeStageFullMapLayoutForSize(width, height);
+  },
+  getActiveOverlayStageRectNorm() {
+    return { ...lastOverlayStageRectNorm };
   },
   getEffectiveBattlemapViewport(output = false) {
     return getEffectiveBattlemapViewport(output);

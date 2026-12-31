@@ -209,3 +209,63 @@ test("edge padding expands detected cutout cleanly and emitted stamps pass Core 
     }
   }
 });
+
+test("rejects strong spatial daylight shift, shifted table seams, and dual-light shadows while keeping object crossing seam intact", () => {
+  const w = 360;
+  const h = 200;
+  const empty = makeFrame(w, h, [180, 180, 180]);
+  const cur = makeFrame(w, h, [180, 180, 180]);
+
+  // Simulate strong warm-left to cool-blue-right lighting shift between reference & scan
+  for (let y = 0; y < h; y++) {
+    const v = y / h;
+    for (let x = 0; x < w; x++) {
+      const u = x / w;
+      const off = (y * w + x) * 4;
+      // Reference: warm bright left, cool blue right
+      empty.rgba[off] = Math.round(210 - 105 * u);
+      empty.rgba[off + 1] = Math.round(205 - 80 * u);
+      empty.rgba[off + 2] = Math.round(188 - 25 * u + 12 * v);
+      // Scan: slightly shifted daylight (warmer right side by +28 R / -24 B!)
+      cur.rgba[off] = Math.round(Math.min(250, empty.rgba[off] * (0.98 + 0.24 * u)));
+      cur.rgba[off + 1] = Math.round(Math.min(250, empty.rgba[off + 1] * (1.0 + 0.06 * u)));
+      cur.rgba[off + 2] = Math.round(Math.min(250, empty.rgba[off + 2] * (1.02 - 0.16 * u)));
+    }
+  }
+
+  // Dark vertical table panel seam at x=210 in empty, shifted by +1px to x=211 in scan!
+  for (let y = 0; y < h; y++) {
+    for (let dx = 0; dx < 2; dx++) {
+      const eo = (y * w + 210 + dx) * 4;
+      empty.rgba[eo] = 32; empty.rgba[eo + 1] = 32; empty.rgba[eo + 2] = 34;
+      const co = (y * w + 211 + dx) * 4;
+      cur.rgba[co] = 32; cur.rgba[co + 1] = 32; cur.rgba[co + 2] = 34;
+    }
+  }
+
+  // Soft-edged dual-light cool cast shadow on empty table (warm lamp blocked -> cooler & darker, smooth penumbra)
+  for (let y = 105; y < 170; y++) {
+    for (let x = 35; x < 110; x++) {
+      const distX = Math.max(0, 44 - x, x - 100);
+      const distY = Math.max(0, 114 - y, y - 160);
+      const penumbra = Math.max(0, 1 - Math.hypot(distX, distY) / 9);
+      if (penumbra <= 0) continue;
+      const off = (y * w + x) * 4;
+      cur.rgba[off] = Math.round(cur.rgba[off] * (1 - 0.40 * penumbra));
+      cur.rgba[off + 1] = Math.round(cur.rgba[off + 1] * (1 - 0.34 * penumbra));
+      cur.rgba[off + 2] = Math.round(cur.rgba[off + 2] * (1 - 0.21 * penumbra));
+    }
+  }
+
+  // One real dark object straddling the shifted vertical seam at x=180..240, y=55..100
+  fillRect(cur, 180, 55, 240, 100, [26, 30, 28]);
+
+  const res = scan3dTerrainCutoutsFromFrames(empty, cur, {
+    physicalSize: { width: 59.2, height: 31.9, unit: "in" },
+    paddingMm: 0,
+    sensitivity: "balanced",
+  });
+
+  assert.equal(res.regions.length, 1, `Expected 1 unified object across seam (zero lighting/seam/shadow false positives), got ${res.regions.length}`);
+  assert.equal(pointInPoly([210 / w, 78 / h], res.regions[0].outer), true, "Object straddling table seam must stay unified without splitting");
+});

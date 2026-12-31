@@ -3,8 +3,15 @@
 //
 // Compares a rectified empty-table reference frame against a one-shot scan frame of the table
 // with physical 3D objects placed on it (ruins, walls, hills, trees, multi-story buildings, hollow
-// courtyards, scatter terrain), optionally fused with an active projector checker-pattern frame
-// to detect even unpainted white/gray 3D objects on light tables.
+// courtyards, scatter terrain), using:
+//   1. Smooth 2D IRLS polynomial illumination normalization (immune to shifting window daylight,
+//      overhead lamp hotspots, camera AWB/exposure drift, and heavy terrain coverage up to ~45%).
+//   2. Seam-aware micro-registration tolerance (±1..2 px around pre-existing table joints/lines)
+//      with seam-bridging for objects straddling a table seam.
+//   3. Dual-light cast-shadow suppression + enclosed flat-top restoration (rejects soft ambient
+//      shadows without eating flat plastic/stone roofs or empty hollow courtyards!).
+//   4. Hysteresis core-to-boundary segmentation with tight morphology (zero oversized halos).
+//   5. Optional locally-normalized structured-light cue for unpainted white-on-white 3D pieces.
 //
 // Outputs smooth outer silhouette polygons + preserved interior courtyard holes, converted into
 // standard `kind: "cutout"` stamps so TT-Beamer treats them identically to manually brushed cutouts.
@@ -18,9 +25,9 @@ function toInches(value, unit = "in") {
 }
 
 export const SCAN_SENSITIVITY_PRESETS = Object.freeze({
-  low: Object.freeze({ id: "low", label: "Low", noiseMult: 3.6, minCut: 22, chromaWeight: 1.3 }),
-  balanced: Object.freeze({ id: "balanced", label: "Balanced", noiseMult: 2.5, minCut: 14, chromaWeight: 1.65 }),
-  high: Object.freeze({ id: "high", label: "High", noiseMult: 1.85, minCut: 10, chromaWeight: 1.9 }),
+  low: Object.freeze({ id: "low", label: "Low", noiseMult: 5.4, minCut: 34, supportRatio: 0.80, chromaWeight: 1.05, shadowRatioMin: 0.46 }),
+  balanced: Object.freeze({ id: "balanced", label: "Balanced", noiseMult: 4.6, minCut: 28, supportRatio: 0.80, chromaWeight: 1.15, shadowRatioMin: 0.48 }),
+  high: Object.freeze({ id: "high", label: "High", noiseMult: 3.3, minCut: 19, supportRatio: 0.76, chromaWeight: 1.35, shadowRatioMin: 0.56 }),
 });
 
 export const SCAN_PADDING_OPTIONS_MM = Object.freeze([0, 2, 4, 6]);
@@ -84,12 +91,11 @@ function rdpOpen(pts, epsSq) {
   return out;
 }
 
-function simplifyClosedPolygon(pts, epsilon = 0.0025, maxVertices = 360) {
+function simplifyClosedPolygon(pts, epsilon = 0.0022, maxVertices = 360) {
   if (!Array.isArray(pts) || pts.length <= 3) return pts || [];
   let eps = Math.max(0.0005, epsilon);
   let best = pts;
   for (let attempt = 0; attempt < 8; attempt++) {
-    // Split closed loop at the two farthest vertices so RDP preserves corners cleanly
     let idxA = 0;
     let maxDist = -1;
     const p0 = pts[0];
@@ -133,7 +139,6 @@ function downsampleRgba(frame, maxDim = 560, targetWidth = null, targetHeight = 
   const src = frame.rgba;
   const sxStep = srcW / w;
   const syStep = srcH / h;
-  // Area-averaged 2x2 box sampling when downscaling >1.5x reduces camera sensor noise cleanly
   const areaSample = sxStep >= 1.5 && syStep >= 1.5;
   for (let y = 0; y < h; y++) {
     const sy0 = Math.min(srcH - 1, Math.floor(y * syStep));
@@ -196,7 +201,7 @@ function morphRect(src, w, h, radius, isDilate) {
   return out;
 }
 
-// Smooth circular dilation for physical mm padding around 3D terrain silhouettes
+// Smooth circular dilation for optional physical mm padding around 3D terrain silhouettes
 function dilateDisk(src, w, h, rx, ry) {
   const radX = Math.max(0, Math.round(rx));
   const radY = Math.max(0, Math.round(ry));
@@ -225,9 +230,130 @@ function dilateDisk(src, w, h, rx, ry) {
   return out;
 }
 
-// Structured-light 3D cue extractor from (darkFrame, checkerFrame) pair.
-// Detects elevated 3D objects (including unpainted white/gray objects on white tables!)
-// via projected cell phase shifts & projector shadow occlusion, immune to DLP row banding.
+function solveLinearSystem(A, b) {
+  const n = b.length;
+  const M = A.map((row, i) => [...row, b[i]]);
+  for (let col = 0; col < n; col++) {
+    let piv = col;
+    for (let r = col + 1; r < n; r++) {
+      if (Math.abs(M[r][col]) > Math.abs(M[piv][col])) piv = r;
+    }
+    if (Math.abs(M[piv][col]) < 1e-12) return null;
+    if (piv !== col) {
+      const tmp = M[col];
+      M[col] = M[piv];
+      M[piv] = tmp;
+    }
+    const div = M[col][col];
+    for (let c = col; c <= n; c++) M[col][c] /= div;
+    for (let r = 0; r < n; r++) {
+      if (r === col) continue;
+      const f = M[r][col];
+      for (let c = col; c <= n; c++) M[r][c] -= f * M[col][c];
+    }
+  }
+  return M.map(row => row[n]);
+}
+
+function evalCubicBasis(u, v) {
+  const u2 = u * u;
+  const v2 = v * v;
+  return [1, u, v, u2, u * v, v2, u2 * u, u2 * v, u * v2, v2 * v];
+}
+
+// Robust IRLS smooth 2D polynomial illumination ratio field per RGB channel.
+// Eliminates spatial daylight/window shifts, overhead lamp hotspots, and camera AWB drift
+// while staying strictly locked onto the bare table (cannot fit localized 3D terrain pieces).
+function fitSpatialIlluminationField(refSmall, curSmall, insideMask) {
+  const w = refSmall.width;
+  const h = refSmall.height;
+  const k = 10;
+  const samples = [];
+  const step = Math.max(2, Math.round(Math.min(w, h) / 68));
+  for (let y = 3; y < h - 3; y += step) {
+    const v = (y + 0.5) / h - 0.5;
+    for (let x = 3; x < w - 3; x += step) {
+      const idx = y * w + x;
+      if (insideMask && !insideMask[idx]) continue;
+      const off = idx * 4;
+      const rr = refSmall.rgba[off];
+      const rg = refSmall.rgba[off + 1];
+      const rb = refSmall.rgba[off + 2];
+      if (rr < 22 || rg < 22 || rb < 22 || rr > 250 || rg > 250 || rb > 250) continue;
+      const u = (x + 0.5) / w - 0.5;
+      samples.push({
+        b: evalCubicBasis(u, v),
+        r: curSmall.rgba[off] / rr,
+        g: curSmall.rgba[off + 1] / rg,
+        bl: curSmall.rgba[off + 2] / rb,
+        w: 1.0,
+        res: 0,
+      });
+    }
+  }
+  if (samples.length < 48) return null;
+
+  let cR = new Array(k).fill(0); cR[0] = 1;
+  let cG = new Array(k).fill(0); cG[0] = 1;
+  let cB = new Array(k).fill(0); cB[0] = 1;
+
+  for (let iter = 0; iter < 5; iter++) {
+    const fitChannel = (key) => {
+      const A = Array.from({ length: k }, () => new Array(k).fill(0));
+      const rhs = new Array(k).fill(0);
+      for (let sIdx = 0; sIdx < samples.length; sIdx++) {
+        const s = samples[sIdx];
+        const wt = s.w;
+        const y = s[key];
+        const bv = s.b;
+        for (let i = 0; i < k; i++) {
+          rhs[i] += wt * bv[i] * y;
+          for (let j = i; j < k; j++) A[i][j] += wt * bv[i] * bv[j];
+        }
+      }
+      for (let i = 0; i < k; i++) {
+        // Gentle ridge penalty on cubic terms keeps field smooth near corners & edges
+        A[i][i] += i >= 6 ? 2e-2 : 1e-4;
+        for (let j = 0; j < i; j++) A[i][j] = A[j][i];
+      }
+      return solveLinearSystem(A, rhs);
+    };
+    const nextR = fitChannel("r");
+    const nextG = fitChannel("g");
+    const nextB = fitChannel("bl");
+    if (!nextR || !nextG || !nextB) break;
+    cR = nextR;
+    cG = nextG;
+    cB = nextB;
+
+    const resList = [];
+    for (let sIdx = 0; sIdx < samples.length; sIdx++) {
+      const s = samples[sIdx];
+      const bv = s.b;
+      let pr = 0, pg = 0, pb = 0;
+      for (let i = 0; i < k; i++) {
+        pr += cR[i] * bv[i];
+        pg += cG[i] * bv[i];
+        pb += cB[i] * bv[i];
+      }
+      s.res = Math.hypot(s.r - pr, s.g - pg, s.bl - pb);
+      resList.push(s.res);
+    }
+    resList.sort((a, b) => a - b);
+    const mad = Math.max(0.014, resList[Math.floor(resList.length * 0.45)] || 0.03);
+    const cutoff = mad * 2.8;
+    for (let sIdx = 0; sIdx < samples.length; sIdx++) {
+      const s = samples[sIdx];
+      const q = s.res / cutoff;
+      s.w = q >= 1.8 ? 0.001 : 1 / (1 + q * q * q * q);
+    }
+  }
+  return { cR, cG, cB };
+}
+
+// Structured-light 3D cue extractor from (darkFrame, checkerFrame) pair (optional opt-in mode).
+// Uses local tile brightness/contrast normalization so projector corner vignetting never causes
+// checkerboard false positives on empty table areas.
 function computeActivePattern3dCue(darkSmall, patternSmall, patternSpec = {}, insideMask = null) {
   const w = darkSmall.width;
   const h = darkSmall.height;
@@ -268,55 +394,67 @@ function computeActivePattern3dCue(darkSmall, patternSmall, patternSpec = {}, in
     }
   }
 
-  const rowBright = new Float32Array(h);
-  const rowDark = new Float32Array(h);
-  const rowContrast = new Float32Array(h);
+  // Fit smooth bilinear left/right & top/bottom bright/dark projector response so corner vignetting
+  // never triggers false occlusions, while large central 3D objects never collapse local contrast.
+  const qBright = [[], [], [], []]; // [TL, TR, BL, BR]
+  const qDark = [[], [], [], []];
   const allBright = [];
   const allDark = [];
+  const halfW = w * 0.5;
+  const halfH = h * 0.5;
+
   for (let y = 0; y < h; y++) {
-    const rb = [];
-    const rd = [];
+    const qy = y < halfH ? 0 : 2;
     for (let x = 0; x < w; x++) {
       const idx = y * w + x;
       const st = expectedState[idx];
+      if (!st) continue;
+      const qi = qy + (x < halfW ? 0 : 1);
       if (st === 1) {
-        rb.push(deltaLum[idx]);
-        if ((x & 1) === 0 && (y & 1) === 0) allBright.push(deltaLum[idx]);
+        if ((x & 1) === 0 && (y & 1) === 0) {
+          qBright[qi].push(deltaLum[idx]);
+          allBright.push(deltaLum[idx]);
+        }
       } else if (st === -1) {
-        rd.push(deltaLum[idx]);
-        if ((x & 1) === 0 && (y & 1) === 0) allDark.push(deltaLum[idx]);
+        if ((x & 1) === 0 && (y & 1) === 0) {
+          qDark[qi].push(deltaLum[idx]);
+          allDark.push(deltaLum[idx]);
+        }
       }
     }
-    rb.sort((a, b) => a - b);
-    rd.sort((a, b) => a - b);
-    rowBright[y] = rb.length ? rb[Math.floor(rb.length * 0.5)] : 0;
-    rowDark[y] = rd.length ? rd[Math.floor(rd.length * 0.5)] : 0;
-    rowContrast[y] = rowBright[y] - rowDark[y];
   }
 
-  allBright.sort((a, b) => a - b);
-  allDark.sort((a, b) => a - b);
-  const medBright = allBright[Math.floor(allBright.length * 0.5)] ?? 0;
-  const medDark = allDark.length ? (allDark[Math.floor(allDark.length * 0.5)] ?? 0) : 0;
+  const pct = (arr, p, fb = 0) => {
+    if (!arr.length) return fb;
+    arr.sort((a, b) => a - b);
+    return arr[Math.min(arr.length - 1, Math.floor(arr.length * p))];
+  };
+  const medBright = pct(allBright, 0.5, 0);
+  const medDark = pct(allDark, 0.5, 0);
   const contrast = medBright - medDark;
-  if (contrast < 16) {
+  if (contrast < 18) {
     return { valid: false, contrast, phaseShiftMask: null, occludedBrightMask: null };
   }
+  const qb = qBright.map(a => pct(a, 0.55, medBright));
+  const qd = qDark.map(a => pct(a, 0.45, medDark));
 
   const phaseShiftMask = new Uint8Array(total);
   const occludedBrightMask = new Uint8Array(total);
   for (let y = 0; y < h; y++) {
-    const rc = rowContrast[y] >= 12 ? rowContrast[y] : contrast;
-    const rb = rowContrast[y] >= 12 ? rowBright[y] : medBright;
-    const rd = rowContrast[y] >= 12 ? rowDark[y] : medDark;
-    const darkLiftCut = rd + Math.max(12, rc * 0.44);
-    const brightDropCut = rd + rc * 0.28;
+    const ty = Math.max(0, Math.min(1, ((y + 0.5) / h - 0.25) / 0.5));
     for (let x = 0; x < w; x++) {
       const idx = y * w + x;
       const st = expectedState[idx];
+      if (!st) continue;
+      const tx = Math.max(0, Math.min(1, ((x + 0.5) / w - 0.25) / 0.5));
+      const lb = (qb[0] * (1 - tx) + qb[1] * tx) * (1 - ty) + (qb[2] * (1 - tx) + qb[3] * tx) * ty;
+      const ld = (qd[0] * (1 - tx) + qd[1] * tx) * (1 - ty) + (qd[2] * (1 - tx) + qd[3] * tx) * ty;
+      const lc = Math.max(14, lb - ld);
+      const darkLiftCut = ld + Math.max(14, lc * 0.48);
+      const brightDropCut = ld + lc * 0.24;
       if (st === -1 && deltaLum[idx] >= darkLiftCut) {
         phaseShiftMask[idx] = 1;
-      } else if (st === 1 && deltaLum[idx] <= brightDropCut && rb - deltaLum[idx] >= 14) {
+      } else if (st === 1 && deltaLum[idx] <= brightDropCut && lb - deltaLum[idx] >= 16) {
         occludedBrightMask[idx] = 1;
       }
     }
@@ -343,92 +481,200 @@ function buildForegroundDiffMask(refSmall, curSmall, {
     const v = (y + 0.5) / h;
     for (let x = 0; x < w; x++) {
       const u = (x + 0.5) / w;
-      insideMask[y * w + x] = (!hasContour || pointInPolygonXY(u, v, tableContour)) ? 1 : 0;
+      if (hasContour) {
+        insideMask[y * w + x] = pointInPolygonXY(u, v, tableContour) ? 1 : 0;
+      } else {
+        // Ignore outermost 2px camera-warp edge border to prevent edge-clipping slivers
+        insideMask[y * w + x] = (x >= 2 && x < w - 2 && y >= 2 && y < h - 2) ? 1 : 0;
+      }
     }
   }
 
-  // 1. Estimate global per-channel ambient lighting gain using robust ratios across table pixels
-  const ratiosR = [];
-  const ratiosG = [];
-  const ratiosB = [];
-  for (let y = 2; y < h - 2; y += 2) {
-    for (let x = 2; x < w - 2; x += 2) {
+  // 1. Fit smooth 2D polynomial illumination field (with global median fallback for dark/tiny frames)
+  const field = fitSpatialIlluminationField(refSmall, curSmall, insideMask);
+  let fallbackGainR = 1;
+  let fallbackGainG = 1;
+  let fallbackGainB = 1;
+  if (!field) {
+    const ratiosR = [];
+    const ratiosG = [];
+    const ratiosB = [];
+    for (let y = 2; y < h - 2; y += 2) {
+      for (let x = 2; x < w - 2; x += 2) {
+        const idx = y * w + x;
+        if (!insideMask[idx]) continue;
+        const off = idx * 4;
+        const rr = refSmall.rgba[off];
+        const rg = refSmall.rgba[off + 1];
+        const rb = refSmall.rgba[off + 2];
+        if (rr > 18 && rr < 245) ratiosR.push(curSmall.rgba[off] / rr);
+        if (rg > 18 && rg < 245) ratiosG.push(curSmall.rgba[off + 1] / rg);
+        if (rb > 18 && rb < 245) ratiosB.push(curSmall.rgba[off + 2] / rb);
+      }
+    }
+    const robustMed = (arr) => {
+      if (arr.length < 24) return 1;
+      arr.sort((a, b) => a - b);
+      return Math.min(2.0, Math.max(0.45, arr[Math.floor(arr.length * 0.5)]));
+    };
+    fallbackGainR = robustMed(ratiosR);
+    fallbackGainG = robustMed(ratiosG);
+    fallbackGainB = robustMed(ratiosB);
+  }
+
+  const gainR = field ? Math.min(2.2, Math.max(0.42, field.cR[0])) : fallbackGainR;
+  const gainG = field ? Math.min(2.2, Math.max(0.42, field.cG[0])) : fallbackGainG;
+  const gainB = field ? Math.min(2.2, Math.max(0.42, field.cB[0])) : fallbackGainB;
+
+  // Precompute illumination-normalized reference RGB + luminance + gradients
+  const refNorm = new Float32Array(total * 3);
+  const refLum = new Float32Array(total);
+  const curLum = new Float32Array(total);
+  for (let y = 0; y < h; y++) {
+    const v = (y + 0.5) / h - 0.5;
+    for (let x = 0; x < w; x++) {
+      const u = (x + 0.5) / w - 0.5;
+      let gr = fallbackGainR;
+      let gg = fallbackGainG;
+      let gb = fallbackGainB;
+      if (field) {
+        const bv = evalCubicBasis(u, v);
+        const { cR, cG, cB } = field;
+        let r = 0, g = 0, b = 0;
+        for (let i = 0; i < 10; i++) {
+          r += cR[i] * bv[i];
+          g += cG[i] * bv[i];
+          b += cB[i] * bv[i];
+        }
+        gr = Math.min(2.2, Math.max(0.42, r));
+        gg = Math.min(2.2, Math.max(0.42, g));
+        gb = Math.min(2.2, Math.max(0.42, b));
+      }
       const idx = y * w + x;
-      if (!insideMask[idx]) continue;
       const off = idx * 4;
-      const rr = refSmall.rgba[off];
-      const rg = refSmall.rgba[off + 1];
-      const rb = refSmall.rgba[off + 2];
-      if (rr > 18 && rr < 245) ratiosR.push(curSmall.rgba[off] / rr);
-      if (rg > 18 && rg < 245) ratiosG.push(curSmall.rgba[off + 1] / rg);
-      if (rb > 18 && rb < 245) ratiosB.push(curSmall.rgba[off + 2] / rb);
+      const rr = Math.min(255, refSmall.rgba[off] * gr);
+      const rg = Math.min(255, refSmall.rgba[off + 1] * gg);
+      const rb = Math.min(255, refSmall.rgba[off + 2] * gb);
+      refNorm[idx * 3] = rr;
+      refNorm[idx * 3 + 1] = rg;
+      refNorm[idx * 3 + 2] = rb;
+      refLum[idx] = 0.299 * rr + 0.587 * rg + 0.114 * rb;
+      curLum[idx] = 0.299 * curSmall.rgba[off] + 0.587 * curSmall.rgba[off + 1] + 0.114 * curSmall.rgba[off + 2];
     }
   }
-  const robustMedian = (arr) => {
-    if (arr.length < 32) return 1;
-    arr.sort((a, b) => a - b);
-    const m = arr[Math.floor(arr.length * 0.5)];
-    return Math.min(1.85, Math.max(0.55, m));
-  };
-  const gainR = robustMedian(ratiosR);
-  const gainG = robustMedian(ratiosG);
-  const gainB = robustMedian(ratiosB);
 
-  const lumAt = (rgba, x, y) => {
-    const o = (y * w + x) * 4;
-    return 0.299 * rgba[o] + 0.587 * rgba[o + 1] + 0.114 * rgba[o + 2];
-  };
+  const refGrad = new Float32Array(total);
+  const curGrad = new Float32Array(total);
+  for (let y = 1; y < h - 1; y++) {
+    for (let x = 1; x < w - 1; x++) {
+      const idx = y * w + x;
+      // Central-difference gradient magnitude (per-pixel slope)
+      refGrad[idx] = 0.5 * Math.hypot(refLum[idx + 1] - refLum[idx - 1], refLum[idx + w] - refLum[idx - w]);
+      curGrad[idx] = 0.5 * Math.hypot(curLum[idx + 1] - curLum[idx - 1], curLum[idx + w] - curLum[idx - w]);
+    }
+  }
 
-  // 2. Per-pixel perceptual luminance + opponent-chroma + texture difference
+  // Locate pre-existing high-contrast reference seams/lines (table panel joints, table borders)
+  const nearRefSeam = new Uint8Array(total);
+  for (let y = 2; y < h - 2; y++) {
+    for (let x = 2; x < w - 2; x++) {
+      if (refGrad[y * w + x] >= 12) {
+        for (let dy = -2; dy <= 2; dy++) {
+          for (let dx = -2; dx <= 2; dx++) {
+            nearRefSeam[(y + dy) * w + (x + dx)] = 1;
+          }
+        }
+      }
+    }
+  }
+
+  // 2. Shift-tolerant perceptual color + texture diff + dual-light cast-shadow suppression
+  const shifts = [
+    [0, 0], [-1, 0], [1, 0], [0, -1], [0, 1],
+    [-1, -1], [1, -1], [-1, 1], [1, 1],
+    [-2, 0], [2, 0], [0, -2], [0, 2],
+  ];
+
   const diffs = new Float32Array(total);
+  const rawDiffsNoShadow = new Float32Array(total);
   const sampleDiffs = [];
+
   for (let y = 0; y < h; y++) {
     for (let x = 0; x < w; x++) {
       const idx = y * w + x;
       if (!insideMask[idx]) continue;
       const off = idx * 4;
-      const rr = Math.min(255, refSmall.rgba[off] * gainR);
-      const rg = Math.min(255, refSmall.rgba[off + 1] * gainG);
-      const rb = Math.min(255, refSmall.rgba[off + 2] * gainB);
       const cr = curSmall.rgba[off];
       const cg = curSmall.rgba[off + 1];
       const cb = curSmall.rgba[off + 2];
+      const lCur = curLum[idx];
 
-      const dr = cr - rr;
-      const dg = cg - rg;
-      const db = cb - rb;
-      const lRef = 0.299 * rr + 0.587 * rg + 0.114 * rb;
-      const lCur = 0.299 * cr + 0.587 * cg + 0.114 * cb;
+      // Allow ±2px shift matching near pre-existing seams, ±1px elsewhere inside interior
+      const canShift2 = x >= 2 && x < w - 2 && y >= 2 && y < h - 2;
+      const canShift1 = x >= 1 && x < w - 1 && y >= 1 && y < h - 1;
+      const tapCount = (nearRefSeam[idx] && canShift2) ? shifts.length : (canShift1 ? 5 : 1);
+
+      let bestD2 = Infinity;
+      let bestIdx = idx;
+      let maxRefG = refGrad[idx];
+      for (let s = 0; s < tapCount; s++) {
+        const sIdx = (y + shifts[s][1]) * w + (x + shifts[s][0]);
+        const s3 = sIdx * 3;
+        const dr = cr - refNorm[s3];
+        const dg = cg - refNorm[s3 + 1];
+        const db = cb - refNorm[s3 + 2];
+        const d2 = dr * dr + dg * dg + db * db;
+        if (d2 < bestD2) {
+          bestD2 = d2;
+          bestIdx = sIdx;
+        }
+        if (refGrad[sIdx] > maxRefG) maxRefG = refGrad[sIdx];
+      }
+
+      const b3 = bestIdx * 3;
+      const rr = refNorm[b3];
+      const rg = refNorm[b3 + 1];
+      const rb = refNorm[b3 + 2];
+      const lRef = refLum[bestIdx];
       const dl = lCur - lRef;
-
-      // Opponent color shift (strongly separates colored/painted terrain from table shadows!)
+      const rgbDist = Math.sqrt(bestD2 / 3);
       const c1Ref = rr - rg;
       const c1Cur = cr - cg;
       const c2Ref = rb - 0.5 * (rr + rg);
       const c2Cur = cb - 0.5 * (cr + cg);
       const chromaDiff = Math.hypot(c1Cur - c1Ref, c2Cur - c2Ref) * 0.65;
-      const rgbDist = Math.sqrt((dr * dr + dg * dg + db * db) / 3);
-      let d = Math.max(rgbDist, Math.abs(dl) * 0.85 + chromaDiff * preset.chromaWeight);
 
-      // Local edge/texture gain helps capture textured gray/white 3D models on matching tables
-      let addedTexture = 0;
-      if (x > 0 && x < w - 1 && y > 0 && y < h - 1) {
-        const gCur = Math.abs(lumAt(curSmall.rgba, x + 1, y) - lumAt(curSmall.rgba, x - 1, y))
-          + Math.abs(lumAt(curSmall.rgba, x, y + 1) - lumAt(curSmall.rgba, x, y - 1));
-        const gRef = Math.abs(lumAt(refSmall.rgba, x + 1, y) - lumAt(refSmall.rgba, x - 1, y))
-          + Math.abs(lumAt(refSmall.rgba, x, y + 1) - lumAt(refSmall.rgba, x, y - 1));
-        addedTexture = Math.max(0, gCur - gRef);
-        if (addedTexture > 14) {
-          d = Math.max(d, addedTexture * 0.62);
+      let d = Math.max(rgbDist, Math.abs(dl) * 0.85 + chromaDiff * preset.chromaWeight);
+      const addedTexture = Math.max(0, curGrad[idx] - maxRefG * 1.15);
+      if (addedTexture > 11) {
+        d = Math.max(d, addedTexture * 1.15);
+      }
+      rawDiffsNoShadow[idx] = d;
+
+      // Suppress smooth subtle lamp specular brightening lobes on bare table (lRatio <= 1.17, zero texture)
+      if (suppressShadows && dl > 4 && lRef > 50) {
+        const lRatio = lCur / Math.max(1, lRef);
+        if (lRatio <= 1.17 && addedTexture < 8 && chromaDiff < 10) {
+          d *= 0.25;
         }
       }
 
-      // Soft cast-shadow suppression:
-      // Smooth darkened regions on the empty table keep identical hue and no added texture.
-      if (suppressShadows && dl < -6 && lRef > 36) {
-        const ratio = lCur / Math.max(1, lRef);
-        if (ratio >= 0.48 && ratio <= 0.96 && chromaDiff < 10.5 && addedTexture < 14) {
-          d *= 0.16;
+      // Physics-based smooth cast-shadow suppression:
+      // Rejects neutral shadows AND dual-light shadows (warm ceiling lamp blocked -> lit by cool skylight)
+      // while preserving dark objects (lRatio < shadowRatioMin), colored objects, and sharp object edges!
+      if (suppressShadows && dl < -5 && lRef > 36) {
+        const lRatio = lCur / Math.max(1, lRef);
+        const kR = cr / Math.max(12, rr);
+        const kG = cg / Math.max(12, rg);
+        const kB = cb / Math.max(12, rb);
+        const ratioSpread = Math.max(kR, kG, kB) - Math.min(kR, kG, kB);
+        const allDimmed = kR < 0.99 && kG < 0.99 && kB < 0.99;
+        const monotonicTemp = (kR <= kG + 0.03 && kG <= kB + 0.03) || (kB <= kG + 0.03 && kG <= kR + 0.03);
+        const isSmoothPenumbra = allDimmed && lRatio >= preset.shadowRatioMin && lRatio <= 0.97
+          && addedTexture < 10 && curGrad[idx] < 13
+          && (ratioSpread < 0.18 || (monotonicTemp && ratioSpread < 0.34));
+        if (isSmoothPenumbra) {
+          d *= 0.14;
         }
       }
 
@@ -437,56 +683,147 @@ function buildForegroundDiffMask(refSmall, curSmall, {
     }
   }
 
-  let cut = threshold;
-  if (!Number.isFinite(cut)) {
+  let coreCut = threshold;
+  if (!Number.isFinite(coreCut)) {
     sampleDiffs.sort((a, b) => a - b);
-    // Use lower percentiles (p35, p60) so heavy 3D terrain coverage (up to ~40% of table!) never inflates cut!
-    const p35 = sampleDiffs[Math.floor(sampleDiffs.length * 0.35)] ?? 3;
-    const p60 = sampleDiffs[Math.floor(sampleDiffs.length * 0.60)] ?? 7;
-    const noiseFloor = Math.max(3.2, p60 - p35);
-    cut = Math.min(46, Math.max(preset.minCut, p35 + noiseFloor * preset.noiseMult));
+    // Use lower percentiles (p35, p65) so heavy 3D terrain coverage (up to ~40% of table) never inflates threshold
+    const p35 = sampleDiffs[Math.floor(sampleDiffs.length * 0.35)] ?? 2;
+    const p65 = sampleDiffs[Math.floor(sampleDiffs.length * 0.65)] ?? 5;
+    const noiseFloor = Math.max(2.4, p65 - p35);
+    coreCut = Math.min(48, Math.max(preset.minCut, p35 + noiseFloor * preset.noiseMult));
   }
+  const supportCut = Math.max(13, coreCut * (preset.supportRatio || 0.78));
 
-  const raw = new Uint8Array(total);
+  // 3. Hysteresis core-to-boundary segmentation (high-confidence seeds grow strictly to crisp object support)
+  const coreRaw = new Uint8Array(total);
+  const suppRaw = new Uint8Array(total);
   for (let i = 0; i < total; i++) {
-    raw[i] = insideMask[i] && diffs[i] >= cut ? 1 : 0;
+    if (!insideMask[i]) continue;
+    if (diffs[i] >= coreCut) coreRaw[i] = 1;
+    if (diffs[i] >= supportCut) suppRaw[i] = 1;
+  }
+  const coreClean = morphRect(morphRect(coreRaw, w, h, 1, false), w, h, 1, true);
+  const hyst = new Uint8Array(total);
+  const q = new Int32Array(total);
+  let qh = 0;
+  let qt = 0;
+  for (let i = 0; i < total; i++) {
+    if (coreClean[i]) {
+      hyst[i] = 1;
+      q[qt++] = i;
+    }
+  }
+  while (qh < qt) {
+    const i = q[qh++];
+    const x = i % w;
+    const y = (i - x) / w;
+    if (x > 0 && suppRaw[i - 1] && !hyst[i - 1]) { hyst[i - 1] = 1; q[qt++] = i - 1; }
+    if (x + 1 < w && suppRaw[i + 1] && !hyst[i + 1]) { hyst[i + 1] = 1; q[qt++] = i + 1; }
+    if (y > 0 && suppRaw[i - w] && !hyst[i - w]) { hyst[i - w] = 1; q[qt++] = i - w; }
+    if (y + 1 < h && suppRaw[i + w] && !hyst[i + w]) { hyst[i + w] = 1; q[qt++] = i + w; }
   }
 
-  // Fuse structured-light 3D cue if a checker/stripe pattern frame was captured
+  // 4. Optional structured-light fusion (only when caller explicitly passes patternFrame)
   let activePatternUsed = false;
   if (patternSmall && patternSmall.width === w && patternSmall.height === h) {
     const cue = computeActivePattern3dCue(curSmall, patternSmall, patternSpec, insideMask);
     if (cue.valid) {
       activePatternUsed = true;
-      const softCut = Math.max(7.5, cut * 0.48);
       const cleanPhase = cue.phaseShiftMask ? morphRect(morphRect(cue.phaseShiftMask, w, h, 1, false), w, h, 1, true) : null;
       const cleanOcc = cue.occludedBrightMask ? morphRect(morphRect(cue.occludedBrightMask, w, h, 1, false), w, h, 1, true) : null;
       const cols = Math.max(4, Math.min(32, Number(patternSpec?.cols) || 16));
       const rows = Math.max(4, Math.min(24, Number(patternSpec?.rows) || 10));
       const cellPx = Math.max(8, Math.min(w / cols, h / rows));
-      const bridgeR = Math.max(3, Math.min(10, Math.round(cellPx * 0.35)));
-      const nearPhase = cleanPhase ? morphRect(cleanPhase, w, h, Math.min(14, Math.round(cellPx * 0.65)), true) : null;
+      const bridgeR = Math.max(3, Math.min(10, Math.round(cellPx * 0.38)));
+      const nearPhase = cleanPhase ? morphRect(cleanPhase, w, h, Math.min(14, Math.round(cellPx * 0.68)), true) : null;
       const cueMask = new Uint8Array(total);
       for (let i = 0; i < total; i++) {
         if (!insideMask[i]) continue;
         if (cleanPhase?.[i]) {
           cueMask[i] = 1;
-        } else if (cleanOcc?.[i] && (nearPhase?.[i] || diffs[i] >= softCut)) {
+        } else if (cleanOcc?.[i] && nearPhase?.[i]) {
           cueMask[i] = 1;
         }
       }
-      // Bridge narrow cell-border exclusion strips (margin < 0.15) between shifted bright & dark cells
       const bridgedCue = morphRect(morphRect(cueMask, w, h, bridgeR, true), w, h, bridgeR, false);
       for (let i = 0; i < total; i++) {
-        if (insideMask[i] && bridgedCue[i]) raw[i] = 1;
+        if (insideMask[i] && bridgedCue[i]) hyst[i] = 1;
       }
     }
   }
 
-  // Open(1) drops single-pixel noise; Close(2) bridges tiny micro-gaps on textured terrain roofs
-  let clean = morphRect(morphRect(raw, w, h, 1, false), w, h, 1, true);
-  clean = morphRect(morphRect(clean, w, h, 2, true), w, h, 2, false);
-  return { mask: clean, threshold: cut, activePatternUsed, gainR, gainG, gainB };
+  // 5. Seam-bridging for real objects straddling a pre-existing dark table seam (bridges strictly
+  //    continuous nearRefSeam gaps up to 6px wide when flanked on opposite sides by foreground)
+  const bridged = new Uint8Array(hyst);
+  for (let y = 6; y < h - 6; y++) {
+    for (let x = 6; x < w - 6; x++) {
+      const idx = y * w + x;
+      if (hyst[idx] || !nearRefSeam[idx] || !insideMask[idx]) continue;
+      let hitL = false, hitR = false, hitU = false, hitD = false;
+      for (let k = 1; k <= 6; k++) {
+        if (hyst[idx - k]) { hitL = true; break; }
+        if (!nearRefSeam[idx - k]) break;
+      }
+      if (hitL) {
+        for (let k = 1; k <= 6; k++) {
+          if (hyst[idx + k]) { hitR = true; break; }
+          if (!nearRefSeam[idx + k]) break;
+        }
+      }
+      if (hitL && hitR) { bridged[idx] = 1; continue; }
+      for (let k = 1; k <= 6; k++) {
+        if (hyst[idx - k * w]) { hitU = true; break; }
+        if (!nearRefSeam[idx - k * w]) break;
+      }
+      if (hitU) {
+        for (let k = 1; k <= 6; k++) {
+          if (hyst[idx + k * w]) { hitD = true; break; }
+          if (!nearRefSeam[idx + k * w]) break;
+        }
+      }
+      if (hitU && hitD) bridged[idx] = 1;
+    }
+  }
+
+  // 6. Enclosed flat-top restoration:
+  // If a real object has a crisp outer perimeter enclosing a smooth flat surface (e.g. flat gray
+  // plastic panel or smooth roof suppressed by shadow filter), restore ONLY enclosed interior pixels
+  // that genuinely differ from the empty table (rawDiffsNoShadow >= supportCut).
+  // Real hollow courtyards show empty table (rawDiffsNoShadow < supportCut) -> courtyards stay OPEN!
+  const edgeClosed = morphRect(morphRect(bridged, w, h, 1, true), w, h, 1, false);
+  const ext = new Uint8Array(total);
+  qh = 0;
+  qt = 0;
+  for (let x = 0; x < w; x++) {
+    if (!edgeClosed[x]) { ext[x] = 1; q[qt++] = x; }
+    const b = (h - 1) * w + x;
+    if (!edgeClosed[b]) { ext[b] = 1; q[qt++] = b; }
+  }
+  for (let y = 1; y < h - 1; y++) {
+    const l = y * w;
+    const r = y * w + w - 1;
+    if (!edgeClosed[l]) { ext[l] = 1; q[qt++] = l; }
+    if (!edgeClosed[r]) { ext[r] = 1; q[qt++] = r; }
+  }
+  while (qh < qt) {
+    const i = q[qh++];
+    const x = i % w;
+    const y = (i - x) / w;
+    if (x > 0 && !edgeClosed[i - 1] && !ext[i - 1]) { ext[i - 1] = 1; q[qt++] = i - 1; }
+    if (x + 1 < w && !edgeClosed[i + 1] && !ext[i + 1]) { ext[i + 1] = 1; q[qt++] = i + 1; }
+    if (y > 0 && !edgeClosed[i - w] && !ext[i - w]) { ext[i - w] = 1; q[qt++] = i - w; }
+    if (y + 1 < h && !edgeClosed[i + w] && !ext[i + w]) { ext[i + w] = 1; q[qt++] = i + w; }
+  }
+  for (let i = 0; i < total; i++) {
+    if (insideMask[i] && !edgeClosed[i] && !ext[i] && rawDiffsNoShadow[i] >= supportCut) {
+      bridged[i] = 1;
+    }
+  }
+
+  // Tight morphology: Open(1) removes stray spikes, Close(1) fills 1px pinholes without bloating masks
+  let clean = morphRect(morphRect(bridged, w, h, 1, false), w, h, 1, true);
+  clean = morphRect(morphRect(clean, w, h, 1, true), w, h, 1, false);
+  return { mask: clean, nearRefSeam, threshold: coreCut, activePatternUsed, gainR, gainG, gainB };
 }
 
 function extractConnectedComponents(mask, w, h) {
@@ -601,13 +938,8 @@ function traceComplexComponentWithHoles(comp, w, h, { minHolePixels = 20 } = {})
   const holeComps = extractConnectedComponents(interiorMask, bw, bh);
   const holes = [];
 
-  // Fill tiny interior pinholes so outer contour & mask stay solid, keep real courtyards as holes!
-  const filledLocal = new Uint8Array(local);
   for (const hc of holeComps) {
-    if (hc.area < minHolePixels) {
-      for (const hi of hc.pixels) filledLocal[hi] = 1;
-      continue;
-    }
+    if (hc.area < minHolePixels) continue;
     const hbw = hc.maxX - hc.minX + 3;
     const hbh = hc.maxY - hc.minY + 3;
     const hBin = new Uint8Array(hbw * hbh);
@@ -622,7 +954,7 @@ function traceComplexComponentWithHoles(comp, w, h, { minHolePixels = 20 } = {})
       x: (p.x - 1 + hc.minX - 1 + comp.minX + 0.5) / w,
       y: (p.y - 1 + hc.minY - 1 + comp.minY + 0.5) / h,
     }));
-    const hSimp = simplifyClosedPolygon(hWorld, 0.0028, 220);
+    const hSimp = simplifyClosedPolygon(hWorld, 0.0025, 220);
     if (hSimp.length >= 3) {
       holes.push(hSimp.map(p => [
         Number(Math.min(1, Math.max(0, p.x)).toFixed(5)),
@@ -631,7 +963,6 @@ function traceComplexComponentWithHoles(comp, w, h, { minHolePixels = 20 } = {})
     }
   }
 
-  // Trace outer boundary on solid-filled silhouette (ensures clean outer perimeter)
   const solidOuter = new Uint8Array(bw * bh);
   for (let i = 0; i < bw * bh; i++) solidOuter[i] = ext[i] ? 0 : 1;
   const outerBound = traceBinaryBoundary(solidOuter, bw, bh);
@@ -640,7 +971,7 @@ function traceComplexComponentWithHoles(comp, w, h, { minHolePixels = 20 } = {})
     x: (p.x - 1 + comp.minX + 0.5) / w,
     y: (p.y - 1 + comp.minY + 0.5) / h,
   }));
-  const outerSimp = simplifyClosedPolygon(outerWorld, 0.0025, 360);
+  const outerSimp = simplifyClosedPolygon(outerWorld, 0.0022, 360);
   if (outerSimp.length < 3) return null;
 
   return {
@@ -655,7 +986,7 @@ function traceComplexComponentWithHoles(comp, w, h, { minHolePixels = 20 } = {})
 /**
  * One-shot 3D terrain cutout scanner.
  * Compares emptyTableFrame vs currentFrame (plus optional structured-light patternFrame)
- * and extracts complex 3D object silhouettes with preserved interior courtyards.
+ * and extracts tight complex 3D object silhouettes with preserved interior courtyards.
  */
 export function scan3dTerrainCutoutsFromFrames(emptyFrame, currentFrame, {
   tableContour = null,
@@ -663,9 +994,9 @@ export function scan3dTerrainCutoutsFromFrames(emptyFrame, currentFrame, {
   patternFrame = null,
   patternSpec = null,
   sensitivity = "balanced",
-  paddingMm = 2,
+  paddingMm = 0,
   minSpanIn = 0.75,
-  minAreaIn2 = 0.4,
+  minAreaIn2 = 0.45,
   minHoleAreaIn2 = 0.85,
   maxAreaFraction = 0.72,
   maxRegions = 36,
@@ -682,7 +1013,15 @@ export function scan3dTerrainCutoutsFromFrames(emptyFrame, currentFrame, {
   const w = refSmall.width;
   const h = refSmall.height;
 
-  const { mask: rawMask, threshold: usedThreshold, activePatternUsed, gainR, gainG, gainB } = buildForegroundDiffMask(
+  const {
+    mask: rawMask,
+    nearRefSeam,
+    threshold: usedThreshold,
+    activePatternUsed,
+    gainR,
+    gainG,
+    gainB,
+  } = buildForegroundDiffMask(
     refSmall,
     curSmall,
     { tableContour, sensitivity, threshold, patternSmall: patSmall, patternSpec, suppressShadows },
@@ -708,10 +1047,21 @@ export function scan3dTerrainCutoutsFromFrames(emptyFrame, currentFrame, {
     if (regions.length >= maxRegions) break;
     const areaFrac = comp.area / (w * h);
     if (areaFrac > maxAreaFraction) continue;
-    const spanWIn = ((comp.maxX - comp.minX + 1) / w) * boardWIn;
-    const spanHIn = ((comp.maxY - comp.minY + 1) / h) * boardHIn;
+    const bboxW = comp.maxX - comp.minX + 1;
+    const bboxH = comp.maxY - comp.minY + 1;
+    const spanWIn = (bboxW / w) * boardWIn;
+    const spanHIn = (bboxH / h) * boardHIn;
     const areaIn2 = comp.area * pxAreaIn2;
     if (Math.max(spanWIn, spanHIn) < minSpanIn || areaIn2 < minAreaIn2) continue;
+
+    // Reject narrow 1-5px table-seam / border registration slivers lying strictly along a pre-existing ref seam
+    if (Math.min(bboxW, bboxH) <= 5) {
+      let seamHits = 0;
+      for (let k = 0; k < comp.pixels.length; k++) {
+        if (nearRefSeam[comp.pixels[k]]) seamHits++;
+      }
+      if ((seamHits / Math.max(1, comp.area)) > 0.65) continue;
+    }
 
     const traced = traceComplexComponentWithHoles(comp, w, h, { minHolePixels });
     if (!traced?.outer || traced.outer.length < 3) continue;

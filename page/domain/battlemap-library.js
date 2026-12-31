@@ -128,6 +128,9 @@ export function normalizeBattlemapSettings(raw) {
   if (typeof raw.liveOutput === "boolean") {
     out.liveOutput = raw.liveOutput;
   }
+  if (raw.overlayAnchor === "table" || raw.overlayAnchor === "map") {
+    out.overlayAnchor = raw.overlayAnchor;
+  }
   if (raw.gridKind === "square" || raw.gridKind === "hex" || raw.gridKind === "ruler") {
     out.gridKind = raw.gridKind;
   }

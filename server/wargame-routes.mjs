@@ -661,6 +661,7 @@ export function createWargameRouteHandler({
             panX: 0.5,
             panY: 0.5,
             liveOutput: body.liveOutput !== undefined ? body.liveOutput !== false : (prevVp?.liveOutput !== false),
+            overlayAnchor: body.overlayAnchor || prevVp?.overlayAnchor || "table",
             updatedAt: Date.now(),
           }, activeSrc)
           : normalizeBattlemapViewport({
@@ -681,6 +682,7 @@ export function createWargameRouteHandler({
             panX: nextVp.panX,
             panY: nextVp.panY,
             liveOutput: nextVp.liveOutput,
+            overlayAnchor: nextVp.overlayAnchor,
           }, { touchUsed: false }).catch(() => {});
         }
         sendJson(res, 200, { ok: true, viewport: nextVp, snapshot: snap });
@@ -793,6 +795,7 @@ export function createWargameRouteHandler({
               panX: 0.5,
               panY: 0.5,
               liveOutput: prevVp?.liveOutput !== false,
+              overlayAnchor: prevVp?.overlayAnchor || "table",
               updatedAt: Date.now(),
             }, battlemap.src);
           platformService.patchBoardState(targetBoardId, { battlemapViewport: nextVp });
@@ -805,6 +808,7 @@ export function createWargameRouteHandler({
               panX: 0.5,
               panY: 0.5,
               liveOutput: prevVp?.liveOutput !== false,
+              overlayAnchor: prevVp?.overlayAnchor || "table",
               updatedAt: Date.now(),
             }, null),
           });

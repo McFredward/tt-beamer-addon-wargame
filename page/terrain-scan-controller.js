@@ -201,8 +201,8 @@ export async function captureAndSaveEmptyTableReference(boardId, { snapshot = nu
 export async function runOneShot3dTerrainScan(boardId, {
   snapshot = null,
   sensitivity = "balanced",
-  paddingMm = 2,
-  useStructuredLight = true,
+  paddingMm = 0,
+  useStructuredLight = false,
   onProgress = () => {},
 } = {}) {
   if (!boardId) throw new Error("No active board selected.");

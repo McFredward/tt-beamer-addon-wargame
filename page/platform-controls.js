@@ -30,13 +30,17 @@ import { resolveBoardBrushAnimations } from "../../../src/app/lib/domain/brush-a
 import {
   computeBattlemapViewportTransform,
   DEFAULT_BATTLEMAP_ZOOM_PRESETS,
+  isPointInsideTableShapeInRect,
   MAX_BATTLEMAP_ZOOM,
   MIN_BATTLEMAP_ZOOM,
   normalizeBattlemapViewport,
-  panViewportByStageDelta,
+  normalizeOverlayAnchor,
+  panViewportByMinimapDelta,
+  resizeViewportFromMinimapCorner,
   resolveBattlemapViewportForMap,
+  tablePointToMapPoint,
   viewportsDiffer,
-  zoomViewportAroundStagePoint,
+  zoomViewportAroundMinimapPoint,
 } from "./domain/battlemap-viewport.js";
 import {
   SCAN_PADDING_OPTIONS_MM,
@@ -342,11 +346,12 @@ let selectedCutoutBrushSizeIn = 2.5;
 let terrainScanBusy = false;
 let terrainScanStatus = "";
 let terrainScanSensitivity = "balanced"; // "low" | "balanced" | "high"
-let terrainScanPaddingMm = 2;
+let terrainScanPaddingMm = 0;
 let terrainScanReplacePrevious = true;
+let terrainScanOptionsOpen = false;
 let emptyTableRefInfo = { loaded: false, boardId: null, hasSavedRef: false, savedAt: null, fallbackCalibrationSrc: null };
 
-// Feature 2: Zoomable Battlemaps & DM Overview/PiP Navigator state
+// Feature 2: Zoomable Battlemaps & Full-Map Stage View state
 let zoomDrawerOpen = false;
 let stagedBattlemapViewport = null;
 let viewportSyncInFlight = false;
@@ -354,10 +359,9 @@ let viewportQueuedSync = null;
 let viewportThrottleTimer = null;
 let lastViewportPushAt = 0;
 let sidebarMinimapCtrl = null;
-let stagePipRootEl = null;
-let stagePipMinimapCtrl = null;
-let stagePipCollapsed = false;
-let mapPanDragStart = null; // { startPt: [u,v], startVp, geomArgs } while dragging map on main stage
+let stageFullMapMode = false;
+let stageFullMapDrag = null; // { mode: "pan"|"nw"|"ne"|"sw"|"se", startU, startV, startVp, currentVp, geomArgs, mapRectNorm }
+let stageFullMapHoverMode = null;
 
 let rulerDragStart = null; // { point: [u,v], base: snapBase|null } | null
 let rulerPointerDownClient = null; // { x, y } | null
@@ -505,7 +509,7 @@ async function apiJson(url, { method = "GET", body = null } = {}) {
   return data;
 }
 
-function getStageNormPointAtClient(clientX, clientY, { useCachedRect = false } = {}) {
+function getRawStageNormPointAtClient(clientX, clientY, { useCachedRect = false } = {}) {
   let rect = useCachedRect ? cachedStageRect : null;
   if (!rect || !rect.width || !rect.height) {
     const canvas = document.getElementById("fx-canvas") || document.getElementById("board-image");
@@ -520,8 +524,26 @@ function getStageNormPointAtClient(clientX, clientY, { useCachedRect = false } =
   ];
 }
 
+function getStageNormPointAtClient(clientX, clientY, opts = {}) {
+  const raw = getRawStageNormPointAtClient(clientX, clientY, opts);
+  if (!raw) return null;
+  const ovRect = window.TT_BEAMER_PLATFORM_OVERLAY?.getActiveOverlayStageRectNorm?.();
+  if (!ovRect || !(ovRect.w > 1e-4 && ovRect.h > 1e-4)) return raw;
+  const isIdentity = Math.abs(ovRect.x) < 1e-4 && Math.abs(ovRect.y) < 1e-4
+    && Math.abs(ovRect.w - 1) < 1e-4 && Math.abs(ovRect.h - 1) < 1e-4;
+  if (isIdentity) return raw;
+  return [
+    Math.min(1.15, Math.max(-0.15, (raw[0] - ovRect.x) / ovRect.w)),
+    Math.min(1.15, Math.max(-0.15, (raw[1] - ovRect.y) / ovRect.h)),
+  ];
+}
+
 function getStageNormPoint(event, opts = {}) {
   return getStageNormPointAtClient(event.clientX, event.clientY, opts);
+}
+
+function getRawStageNormPoint(event, opts = {}) {
+  return getRawStageNormPointAtClient(event.clientX, event.clientY, opts);
 }
 
 function activeFeatures() {
@@ -556,7 +578,7 @@ function clearPendingMeasure() {
   erasedStampsBatch = [];
   erasedRulersBatch = [];
   fogDragStart = null;
-  mapPanDragStart = null;
+  stageFullMapDrag = null;
   draggingStampPointerDownClient = null;
   cachedStageRect = null;
   if (activeStagePointerId !== null) {
@@ -1088,14 +1110,17 @@ async function activateBattlemapAutoOriented(item, fileForProbe = null) {
   }
   const resolvedFit = saved.fit || "stretch";
   const resolvedBrightness = saved.brightness ?? snapshot?.battlemap?.brightness ?? 0.78;
-  const curLiveOut = getCommittedBattlemapViewport().liveOutput;
-  const restoredViewport = (saved.zoom > 1 || saved.panX !== undefined || saved.panY !== undefined)
+  const curVp = getCommittedBattlemapViewport();
+  const curLiveOut = curVp.liveOutput;
+  const curAnchor = curVp.overlayAnchor || "table";
+  const restoredViewport = (saved.zoom > 1 || saved.panX !== undefined || saved.panY !== undefined || saved.overlayAnchor)
     ? {
       src: item.src,
       zoom: saved.zoom ?? 1,
       panX: saved.panX ?? 0.5,
       panY: saved.panY ?? 0.5,
       liveOutput: saved.liveOutput !== undefined ? saved.liveOutput : curLiveOut,
+      overlayAnchor: saved.overlayAnchor || curAnchor,
     }
     : {
       src: item.src,
@@ -1103,6 +1128,7 @@ async function activateBattlemapAutoOriented(item, fileForProbe = null) {
       panX: 0.5,
       panY: 0.5,
       liveOutput: curLiveOut,
+      overlayAnchor: curAnchor,
     };
   stagedBattlemapViewport = null;
   const res = await apiJson("/api/platform/battlemap", {
@@ -1186,7 +1212,7 @@ async function setActiveBattlemap(patchOrNull, { persistMapSettings = false } = 
   if (!activeBoardId) return;
   if (patchOrNull === null) {
     stagedBattlemapViewport = null;
-    if (activeTool === "map-pan") activeTool = "none";
+    if (stageFullMapMode) setStageFullMapMode(false);
   }
   const body = patchOrNull === null
     ? { boardId: activeBoardId, clear: true }
@@ -1201,7 +1227,7 @@ async function setActiveBattlemap(patchOrNull, { persistMapSettings = false } = 
 }
 
 // ---------------------------------------------------------------------------
-// Battlemap Zoom & Pan Viewport State, Live/Staged Sync & Floating Stage PiP
+// Battlemap Zoom Viewport State, Live/Staged Sync & Full-Map Stage Mode
 // ---------------------------------------------------------------------------
 
 function getCommittedBattlemapViewport() {
@@ -1387,142 +1413,67 @@ function resetBattlemapViewport() {
   setStatus(editing.liveOutput !== false ? "Reset battlemap zoom to 1.0× (full map)." : "Staged 1.0× full map — click Apply to update /output/.");
 }
 
+function setStageFullMapMode(enabled) {
+  const next = Boolean(enabled && snapshot?.battlemap?.src && !isOutputOrSsrPage());
+  stageFullMapMode = next;
+  if (!stageFullMapMode) {
+    stageFullMapDrag = null;
+    stageFullMapHoverMode = null;
+  }
+  window.TT_BEAMER_PLATFORM_OVERLAY?.setStageFullMapMode?.(stageFullMapMode);
+  window.TT_BEAMER_PLATFORM_OVERLAY?.setStageFullMapInteraction?.({ hoverMode: stageFullMapHoverMode, dragging: false });
+  if (typeof document !== "undefined" && document.body) {
+    document.body.classList.toggle("platform-fullmap-stage-active", stageFullMapMode);
+    if (!stageFullMapMode) {
+      const stg = document.getElementById("stage");
+      if (stg) stg.style.cursor = "";
+    }
+  }
+  syncTouchStageLock();
+  syncOverlayViewportPreview();
+  patchViewportControlsInPlace();
+}
+
+function setViewportOverlayAnchor(anchor) {
+  const bm = snapshot?.battlemap;
+  if (!bm?.src) return;
+  const cleanAnchor = normalizeOverlayAnchor(anchor);
+  const editing = getEditingBattlemapViewport();
+  const committed = getCommittedBattlemapViewport();
+  const nextEditing = { ...editing, overlayAnchor: cleanAnchor, updatedAt: Date.now() };
+  stagedBattlemapViewport = nextEditing;
+  const nextCommitted = { ...committed, overlayAnchor: cleanAnchor, updatedAt: Date.now() };
+  if (snapshot?.boardState) {
+    snapshot.boardState.battlemapViewport = nextCommitted;
+  }
+  pushBattlemapViewportToServer(nextCommitted, { immediate: true, persistMapSettings: true });
+  syncOverlayViewportPreview();
+  patchViewportControlsInPlace();
+  setStatus(cleanAnchor === "map"
+    ? "Elements follow full battlemap — stamps, fog, FX & cutouts move when you pan or zoom."
+    : "Elements stay on table area — overlays stay fixed to the projected tabletop.");
+}
+
 function syncOverlayViewportPreview() {
   const bm = snapshot?.battlemap;
   if (!bm?.src) {
+    if (stageFullMapMode) {
+      stageFullMapMode = false;
+      window.TT_BEAMER_PLATFORM_OVERLAY?.setStageFullMapMode?.(false);
+      document.body?.classList?.remove?.("platform-fullmap-stage-active");
+    }
     window.TT_BEAMER_PLATFORM_OVERLAY?.setLocalBattlemapViewport?.(null, { forcePreviewVisible: false });
-    updateFloatingStageMinimap();
     return;
   }
   const editing = getEditingBattlemapViewport();
   const pending = hasPendingStagedViewport();
   const forceVis = Boolean(
     pending ||
-    activeTool === "map-pan" ||
     sidebarMinimapCtrl?.isDragging?.() ||
-    stagePipMinimapCtrl?.isDragging?.() ||
-    mapPanDragStart,
+    stageFullMapDrag,
   );
   window.TT_BEAMER_PLATFORM_OVERLAY?.setLocalBattlemapViewport?.(editing, { forcePreviewVisible: forceVis });
   sidebarMinimapCtrl?.redraw?.();
-  updateFloatingStageMinimap();
-}
-
-function updateFloatingStageMinimap() {
-  if (typeof document === "undefined" || isOutputOrSsrPage()) return;
-  const stageWrap = document.querySelector(".projection-area") || document.getElementById("stage")?.parentElement;
-  const bm = snapshot?.battlemap;
-  const editing = getEditingBattlemapViewport();
-  const geomArgs = bm?.src ? getActiveBattlemapGeometryArgs() : null;
-  const tr = geomArgs ? computeBattlemapViewportTransform({ ...geomArgs, zoom: editing.zoom, panX: editing.panX, panY: editing.panY }) : null;
-  const pending = hasPendingStagedViewport();
-  const shouldShow = Boolean(
-    stageWrap &&
-    hasDashboardTools() &&
-    bm?.src &&
-    (tr?.isZoomed || tr?.isPanned || pending || activeTool === "map-pan"),
-  );
-
-  if (!shouldShow) {
-    if (stagePipRootEl) stagePipRootEl.hidden = true;
-    return;
-  }
-
-  if (!stagePipRootEl || !stagePipRootEl.isConnected) {
-    stagePipMinimapCtrl?.destroy?.();
-    stagePipRootEl = document.createElement("div");
-    stagePipRootEl.id = "platform-stage-zoom-pip";
-    stagePipRootEl.className = "platform-stage-zoom-pip";
-
-    const head = document.createElement("div");
-    head.className = "platform-zoom-pip-head";
-    const statusGroup = document.createElement("span");
-    statusGroup.className = "platform-zoom-pip-status";
-    const dot = document.createElement("span");
-    dot.className = "platform-zoom-pip-dot";
-    const lbl = document.createElement("span");
-    lbl.className = "platform-zoom-pip-label";
-    statusGroup.append(dot, lbl);
-
-    const headBtns = document.createElement("div");
-    headBtns.className = "platform-zoom-pip-btns";
-
-    const resetBtn = document.createElement("button");
-    resetBtn.type = "button";
-    resetBtn.className = "platform-zoom-pip-btn";
-    resetBtn.dataset.pipAction = "reset";
-    resetBtn.textContent = "1×";
-    resetBtn.title = "Reset zoom to full battlemap";
-    resetBtn.addEventListener("click", (e) => { e.stopPropagation(); resetBattlemapViewport(); });
-
-    const collapseBtn = document.createElement("button");
-    collapseBtn.type = "button";
-    collapseBtn.className = "platform-zoom-pip-btn";
-    collapseBtn.dataset.pipAction = "collapse";
-    collapseBtn.title = "Collapse / expand map overview";
-    collapseBtn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      stagePipCollapsed = !stagePipCollapsed;
-      updateFloatingStageMinimap();
-    });
-
-    headBtns.append(resetBtn, collapseBtn);
-    head.append(statusGroup, headBtns);
-
-    const body = document.createElement("div");
-    body.className = "platform-zoom-pip-body";
-
-    stagePipMinimapCtrl = createInteractiveMinimapCanvas({
-      compact: true,
-      getBattlemap: () => snapshot?.battlemap ?? null,
-      getCommittedViewport: () => getCommittedBattlemapViewport(),
-      getEditingViewport: () => getEditingBattlemapViewport(),
-      getTableAspect: () => getActiveTableAspectDimensions(),
-      onViewportChange: (vp) => handleDmViewportChange(vp, { commit: false }),
-      onViewportCommit: (vp) => handleDmViewportChange(vp, { commit: true }),
-    });
-
-    const stagedActions = document.createElement("div");
-    stagedActions.className = "platform-zoom-pip-actions";
-    const applyBtn = document.createElement("button");
-    applyBtn.type = "button";
-    applyBtn.className = "rd-btn rd-btn-primary platform-zoom-pip-apply";
-    applyBtn.textContent = "Apply to /output/";
-    applyBtn.addEventListener("click", (e) => { e.stopPropagation(); applyStagedViewportToOutput(); });
-    const discardBtn = document.createElement("button");
-    discardBtn.type = "button";
-    discardBtn.className = "rd-btn rd-btn-ghost platform-zoom-pip-discard";
-    discardBtn.textContent = "Reset";
-    discardBtn.title = "Discard staged zoom and return to live /output/ view";
-    discardBtn.addEventListener("click", (e) => { e.stopPropagation(); discardStagedViewport(); });
-    stagedActions.append(applyBtn, discardBtn);
-
-    body.append(stagePipMinimapCtrl.element, stagedActions);
-    stagePipRootEl.append(head, body);
-    stageWrap.append(stagePipRootEl);
-  }
-
-  stagePipRootEl.hidden = false;
-  stagePipRootEl.classList.toggle("is-collapsed", stagePipCollapsed);
-  stagePipRootEl.classList.toggle("is-staged", pending);
-  const dot = stagePipRootEl.querySelector(".platform-zoom-pip-dot");
-  const lbl = stagePipRootEl.querySelector(".platform-zoom-pip-label");
-  const resetBtn = stagePipRootEl.querySelector('[data-pip-action="reset"]');
-  const collapseBtn = stagePipRootEl.querySelector('[data-pip-action="collapse"]');
-  const body = stagePipRootEl.querySelector(".platform-zoom-pip-body");
-  const actions = stagePipRootEl.querySelector(".platform-zoom-pip-actions");
-
-  const modeTag = pending ? "Staged" : (editing.liveOutput !== false ? "Live" : "Paused");
-  if (dot) {
-    dot.classList.toggle("is-live", !pending && editing.liveOutput !== false);
-    dot.classList.toggle("is-staged", pending);
-  }
-  if (lbl) lbl.textContent = `${editing.zoom.toFixed(1)}× · ${modeTag}`;
-  if (resetBtn) resetBtn.hidden = !(tr?.isZoomed || tr?.isPanned);
-  if (collapseBtn) collapseBtn.textContent = stagePipCollapsed ? "+" : "−";
-  if (body) body.hidden = stagePipCollapsed;
-  if (actions) actions.hidden = !pending;
-  if (!stagePipCollapsed) stagePipMinimapCtrl?.redraw?.();
 }
 
 function patchViewportControlsInPlace() {
@@ -1570,16 +1521,22 @@ function patchViewportControlsInPlace() {
     }
   }
 
-  const panStageBtn = host.querySelector("#platform-bm-pan-stage-btn");
-  if (panStageBtn) {
-    const isPanningStage = activeTool === "map-pan";
-    panStageBtn.className = isPanningStage ? "rd-btn rd-btn-primary" : "rd-btn rd-btn-ghost";
-    panStageBtn.setAttribute("aria-pressed", isPanningStage ? "true" : "false");
-    panStageBtn.textContent = isPanningStage ? "Done panning on stage" : "Pan & zoom on stage";
+  const fullMapBtn = host.querySelector("#platform-bm-fullmap-stage-btn");
+  if (fullMapBtn) {
+    fullMapBtn.className = stageFullMapMode ? "rd-btn rd-btn-primary" : "rd-btn rd-btn-ghost";
+    fullMapBtn.setAttribute("aria-pressed", stageFullMapMode ? "true" : "false");
+    fullMapBtn.textContent = stageFullMapMode ? "Full map on stage: ON" : "Full map on stage";
+  }
+
+  const anchorBtns = host.querySelectorAll("[data-bm-overlay-anchor]");
+  const curAnchor = normalizeOverlayAnchor(editing.overlayAnchor);
+  for (const b of anchorBtns) {
+    const active = b.dataset.bmOverlayAnchor === curAnchor;
+    b.className = active ? "rd-btn rd-btn-primary" : "rd-btn rd-btn-ghost";
+    b.setAttribute("aria-pressed", active ? "true" : "false");
   }
 
   sidebarMinimapCtrl?.redraw?.();
-  updateFloatingStageMinimap();
 }
 
 // ---------------------------------------------------------------------------
@@ -1645,7 +1602,7 @@ async function handleRun3dTerrainScan() {
       snapshot,
       sensitivity: terrainScanSensitivity,
       paddingMm: terrainScanPaddingMm,
-      useStructuredLight: true,
+      useStructuredLight: false,
       onProgress: (msg) => {
         terrainScanStatus = msg;
         setStatus(msg);
@@ -1653,11 +1610,30 @@ async function handleRun3dTerrainScan() {
       },
     });
 
-    const newStamps = res.stamps || [];
+    let newStamps = res.stamps || [];
     if (!newStamps.length) {
       terrainScanStatus = "No 3D objects detected compared to the empty table. Try High sensitivity or re-save the empty table.";
       setStatus(terrainScanStatus);
       return;
+    }
+
+    // If elements are anchored to the full battlemap while zoomed/panned, convert scanned physical
+    // table coordinates [0..1] into full-map coordinates so cutouts align over the real 3D objects!
+    const committedVp = getCommittedBattlemapViewport();
+    if (snapshot?.battlemap?.src && committedVp.overlayAnchor === "map") {
+      const tr = computeBattlemapViewportTransform({
+        ...getActiveBattlemapGeometryArgs(),
+        zoom: committedVp.zoom,
+        panX: committedVp.panX,
+        panY: committedVp.panY,
+      });
+      newStamps = newStamps.map(st => ({
+        ...st,
+        center: Array.isArray(st.center) ? tablePointToMapPoint(st.center, tr).map(v => Number(v.toFixed(5))) : st.center,
+        points: Array.isArray(st.points)
+          ? st.points.map(p => tablePointToMapPoint(p, tr).map(v => Number(v.toFixed(5))))
+          : st.points,
+      }));
     }
 
     const removedPrevious = terrainScanReplacePrevious
@@ -1947,13 +1923,13 @@ function isTouchDrawingActive() {
     aimingStampStart ||
     rulerDragStart ||
     erasingStroke ||
-    mapPanDragStart ||
+    stageFullMapDrag ||
     draggingStampId,
   );
 }
 
 function isStageToolActive() {
-  return Boolean(hasDashboardTools() && (activeTool !== "none" || isTouchDrawingActive()));
+  return Boolean(hasDashboardTools() && (activeTool !== "none" || stageFullMapMode || isTouchDrawingActive()));
 }
 
 function syncTouchStageLock() {
@@ -1961,8 +1937,7 @@ function syncTouchStageLock() {
   const active = isStageToolActive();
   if (active) document.body.dataset.platformTouchStage = "1";
   else delete document.body.dataset.platformTouchStage;
-  if (activeTool === "map-pan") document.body.dataset.platformMapPan = mapPanDragStart ? "dragging" : "1";
-  else delete document.body.dataset.platformMapPan;
+  delete document.body.dataset.platformMapPan;
   const prevDockMode = document.body.dataset.platformWargameMode === "1";
   const dockMode = shouldDockModularTools();
   if (dockMode) document.body.dataset.platformWargameMode = "1";
@@ -2331,11 +2306,10 @@ function applySnapshot(next) {
   const nextBmSrc = next?.battlemap?.src || null;
   if (!nextBmSrc) {
     stagedBattlemapViewport = null;
-    if (activeTool === "map-pan") activeTool = "none";
+    if (stageFullMapMode) setStageFullMapMode(false);
   } else if (
     !sidebarMinimapCtrl?.isDragging?.() &&
-    !stagePipMinimapCtrl?.isDragging?.() &&
-    !mapPanDragStart
+    !stageFullMapDrag
   ) {
     const committed = getCommittedBattlemapViewport();
     if (!stagedBattlemapViewport || stagedBattlemapViewport.src !== nextBmSrc) {
@@ -2520,6 +2494,9 @@ function computeDashboardRenderKey(dockMode) {
     terrainScanSensitivity,
     terrainScanPaddingMm,
     terrainScanReplacePrevious ? 1 : 0,
+    terrainScanOptionsOpen ? 1 : 0,
+    terrainScanStatus,
+    stageFullMapMode ? 1 : 0,
     emptyTableRefInfo.hasSavedRef ? `saved:${emptyTableRefInfo.savedAt || ""}` : (emptyTableRefInfo.fallbackCalibrationSrc ? "cal" : "none"),
     fog.enabled ? 1 : 0,
     fog.softEdge !== false ? 1 : 0,
@@ -2702,7 +2679,7 @@ function renderDashboardPanel({ force = false } = {}) {
     void refreshBattlemapLibrary({ silent: true });
   }
 
-  if (!force && ((activeRangeDrag && host.contains(activeRangeDrag)) || sidebarMinimapCtrl?.isDragging?.() || stagePipMinimapCtrl?.isDragging?.() || mapPanDragStart)) {
+  if (!force && ((activeRangeDrag && host.contains(activeRangeDrag)) || sidebarMinimapCtrl?.isDragging?.() || stageFullMapDrag)) {
     deferredRenderAfterDrag = true;
     patchDashboardDynamicState();
     return;
@@ -2946,11 +2923,11 @@ function renderDashboardPanel({ force = false } = {}) {
       bmCard.append(dropHint);
     }
 
-    // Interactive Zoom & Pan Navigator Drawer (visible whenever a battlemap is active)
+    // Interactive Zoom Navigator Drawer (visible whenever a battlemap is active)
     if (bm?.src) {
       const editingVp = getEditingBattlemapViewport();
       const pendingStaged = hasPendingStagedViewport();
-      if (editingVp.zoom > 1.01 || pendingStaged || activeTool === "map-pan") {
+      if (editingVp.zoom > 1.01 || pendingStaged || stageFullMapMode) {
         zoomDrawerOpen = true;
       }
 
@@ -2965,7 +2942,7 @@ function renderDashboardPanel({ force = false } = {}) {
 
       const zoomSum = document.createElement("summary");
       const zoomSumTitle = document.createElement("span");
-      zoomSumTitle.textContent = "Zoom & Pan";
+      zoomSumTitle.textContent = "Zoom";
       const zoomSumBadge = document.createElement("span");
       zoomSumBadge.id = "platform-bm-zoom-badge";
       zoomSumBadge.className = (editingVp.zoom > 1.01 || pendingStaged) ? "platform-drawer-badge is-on" : "platform-drawer-badge";
@@ -2978,11 +2955,11 @@ function renderDashboardPanel({ force = false } = {}) {
       zoomBody.className = "platform-drawer-body platform-zoom-body";
 
       sidebarMinimapCtrl = createInteractiveMinimapCanvas({
-        compact: false,
         getBattlemap: () => snapshot?.battlemap ?? null,
         getCommittedViewport: () => getCommittedBattlemapViewport(),
         getEditingViewport: () => getEditingBattlemapViewport(),
         getTableAspect: () => getActiveTableAspectDimensions(),
+        getTableShape: () => snapshot?.config?.surface?.tableShape ?? null,
         onViewportChange: (vp) => handleDmViewportChange(vp, { commit: false }),
         onViewportCommit: (vp) => handleDmViewportChange(vp, { commit: true }),
       });
@@ -3046,7 +3023,7 @@ function renderDashboardPanel({ force = false } = {}) {
       zPresetsRow.append(zResetBtn);
       zoomBody.append(zPresetsRow);
 
-      // Live on /output/ toggle + Pan directly on main stage toggle
+      // Live on /output/ toggle + Full map on stage Dashboard view toggle
       const zModeRow = document.createElement("div");
       zModeRow.className = "platform-zoom-mode-row";
 
@@ -3062,26 +3039,49 @@ function renderDashboardPanel({ force = false } = {}) {
       liveTxt.textContent = "Live on /output/";
       liveLabel.append(liveCb, liveTxt);
 
-      const panStageBtn = document.createElement("button");
-      panStageBtn.id = "platform-bm-pan-stage-btn";
-      panStageBtn.type = "button";
-      panStageBtn.className = activeTool === "map-pan" ? "rd-btn rd-btn-primary" : "rd-btn rd-btn-ghost";
-      panStageBtn.setAttribute("aria-pressed", activeTool === "map-pan" ? "true" : "false");
-      panStageBtn.textContent = activeTool === "map-pan" ? "Done panning on stage" : "Pan & zoom on stage";
-      panStageBtn.title = "Drag directly on the main stage to pan the map and use mouse wheel to zoom";
-      panStageBtn.addEventListener("click", () => {
-        clearPendingMeasure();
-        activeTool = activeTool === "map-pan" ? "none" : "map-pan";
-        syncTouchStageLock();
-        syncOverlayViewportPreview();
-        setStatus(activeTool === "map-pan"
-          ? "Drag on the main stage to pan the battlemap, scroll wheel to zoom, double-click to toggle zoom."
-          : "Exited stage map pan mode.");
-        renderDashboardPanel();
+      const fullMapBtn = document.createElement("button");
+      fullMapBtn.id = "platform-bm-fullmap-stage-btn";
+      fullMapBtn.type = "button";
+      fullMapBtn.className = stageFullMapMode ? "rd-btn rd-btn-primary" : "rd-btn rd-btn-ghost";
+      fullMapBtn.setAttribute("aria-pressed", stageFullMapMode ? "true" : "false");
+      fullMapBtn.textContent = stageFullMapMode ? "Full map on stage: ON" : "Full map on stage";
+      fullMapBtn.title = "Show the entire battlemap on the main Dashboard stage — live camera inside the calibrated table shape, darkened outside";
+      fullMapBtn.addEventListener("click", () => {
+        setStageFullMapMode(!stageFullMapMode);
+        setStatus(stageFullMapMode
+          ? "Full map view active on stage — drag the table shape to pan, drag corners to resize, scroll to zoom."
+          : "Returned to standard tabletop stage view.");
       });
 
-      zModeRow.append(liveLabel, panStageBtn);
+      zModeRow.append(liveLabel, fullMapBtn);
       zoomBody.append(zModeRow);
+
+      // Element Anchor setting: Table area (fixed to projector area) vs Full map (moves & scales with battlemap!)
+      const curAnchor = normalizeOverlayAnchor(editingVp.overlayAnchor);
+      const anchorRow = document.createElement("div");
+      anchorRow.id = "platform-bm-overlay-anchor-row";
+      anchorRow.className = "platform-zoom-anchor-row";
+      const anchorLbl = document.createElement("span");
+      anchorLbl.className = "platform-field-hint";
+      anchorLbl.textContent = "Elements:";
+      const anchorBtns = document.createElement("div");
+      anchorBtns.className = "platform-compact-chips";
+      for (const [aId, aLabel, aTitle] of [
+        ["table", "Table area", "Elements, fog, FX & cutouts stay fixed to the projected tabletop area"],
+        ["map", "Full map", "Elements, fog, FX & cutouts apply to the entire battlemap and move when you pan or zoom"],
+      ]) {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.dataset.bmOverlayAnchor = aId;
+        b.className = curAnchor === aId ? "rd-btn rd-btn-primary" : "rd-btn rd-btn-ghost";
+        b.setAttribute("aria-pressed", curAnchor === aId ? "true" : "false");
+        b.textContent = aLabel;
+        b.title = aTitle;
+        b.addEventListener("click", () => setViewportOverlayAnchor(aId));
+        anchorBtns.append(b);
+      }
+      anchorRow.append(anchorLbl, anchorBtns);
+      zoomBody.append(anchorRow);
 
       // Staged Apply / Discard bar (shown whenever Live on /output/ is OFF and DM has moved the box!)
       const stagedBar = document.createElement("div");
@@ -3114,7 +3114,7 @@ function renderDashboardPanel({ force = false } = {}) {
 
       const zoomTip = document.createElement("span");
       zoomTip.className = "platform-field-hint";
-      zoomTip.textContent = "Drag the box to pan, drag corners to resize, scroll to zoom, or click anywhere to jump.";
+      zoomTip.textContent = "Drag the table shape to pan, drag corners to resize, scroll to zoom, or click anywhere to jump.";
       zoomBody.append(zoomTip);
 
       zoomDet.append(zoomSum, zoomBody);
@@ -3291,8 +3291,7 @@ function renderDashboardPanel({ force = false } = {}) {
     toolHeading.className = "platform-section-title";
     toolHeading.textContent = "Tabletop Tools";
 
-    const activeCardInfo = PRIMARY_TOOL_CARDS.find(c => c.id === activeTool)
-      || (activeTool === "map-pan" ? { id: "map-pan", label: "Pan & Zoom Map" } : null);
+    const activeCardInfo = PRIMARY_TOOL_CARDS.find(c => c.id === activeTool);
     if (activeCardInfo) {
       const exitToolBtn = document.createElement("button");
       exitToolBtn.id = "platform-active-tool-pill";
@@ -3377,7 +3376,7 @@ function renderDashboardPanel({ force = false } = {}) {
     toolsCard.append(toolsHead, toolGrid);
 
     // Contextual tool options strip directly under the 3×3 VTT grid
-    if (activeTool !== "none" && activeTool !== "map-pan") {
+    if (activeTool !== "none") {
       const optBox = document.createElement("div");
       optBox.id = "platform-tool-options";
       optBox.className = "platform-tool-options";
@@ -3599,6 +3598,9 @@ function renderDashboardPanel({ force = false } = {}) {
           dot.className = "platform-chip-dot";
           dot.style.background = `radial-gradient(circle at 35% 35%, ${item.secondaryColor || "#fde047"}, ${item.color || "#ff6b1a"})`;
           b.append(dot, document.createTextNode(item.name));
+          b.addEventListener("pointerenter", () => {
+            window.TT_BEAMER_PLATFORM_OVERLAY?.prewarmFxShader?.(item.effect || "fire");
+          });
           b.addEventListener("click", () => {
             selectedFxMode = "paint";
             selectedFxAnimId = item.id;
@@ -4056,7 +4058,7 @@ function renderDashboardPanel({ force = false } = {}) {
           optBox.append(hint);
         }
 
-        // One-Shot Auto 3D Environment Scan Sub-Card
+        // Clean One-Shot 3D Scan Sub-Card
         const camReady = hasConnectedCamera();
         const hasCalFallback = Boolean(emptyTableRefInfo.fallbackCalibrationSrc || snapshot?.config?.surface?.snapshotSrc);
         const hasAnyRef = Boolean(emptyTableRefInfo.hasSavedRef || hasCalFallback);
@@ -4068,97 +4070,149 @@ function renderDashboardPanel({ force = false } = {}) {
         const scanHead = document.createElement("div");
         scanHead.className = "platform-cutout-scan-head";
         const scanTitle = document.createElement("strong");
-        scanTitle.textContent = "Auto 3D terrain scan";
+        scanTitle.textContent = "3D Scan";
         const refBadge = document.createElement("span");
-        refBadge.className = hasAnyRef ? "platform-drawer-badge is-on" : "platform-drawer-badge";
-        refBadge.textContent = emptyTableRefInfo.hasSavedRef
-          ? "Empty table saved"
-          : (hasCalFallback ? "Using calibration photo" : "No empty table yet");
+        refBadge.className = (camReady && hasAnyRef) ? "platform-drawer-badge is-on" : "platform-drawer-badge";
+        refBadge.textContent = !camReady
+          ? "Camera off"
+          : (emptyTableRefInfo.hasSavedRef
+            ? "Empty table ready"
+            : (hasCalFallback ? "Ready (calibration)" : "Empty table needed"));
+        refBadge.title = !camReady
+          ? CAMERA_REQUIRED_TOOLTIP
+          : (emptyTableRefInfo.hasSavedRef
+            ? "Using your saved clean empty-table photo as reference."
+            : (hasCalFallback
+              ? "Using your Auto-Calibrate Table photo as reference. You can also save a dedicated empty-table photo anytime."
+              : "Clear 3D objects off the table and save an empty-table photo first."));
         scanHead.append(scanTitle, refBadge);
 
-        const scanDesc = document.createElement("span");
-        scanDesc.className = "platform-field-hint";
-        scanDesc.textContent = "Compares your table once against the empty table to mask complex 3D objects — then edit freely with Brush or Erase.";
-
-        const scanBtns = document.createElement("div");
-        scanBtns.className = "platform-cutout-scan-actions";
+        // Primary full-width action button (guides first-time setup automatically!)
+        const primaryScanRow = document.createElement("div");
+        primaryScanRow.className = "platform-cutout-scan-primary";
 
         const scanNowBtn = document.createElement("button");
         scanNowBtn.id = "platform-cutout-scan-btn";
         scanNowBtn.type = "button";
-        scanNowBtn.className = "rd-btn rd-btn-primary";
-        scanNowBtn.textContent = terrainScanBusy ? "Scanning…" : "Scan 3D objects";
-        scanNowBtn.disabled = terrainScanBusy || !camReady || !hasAnyRef;
-        scanNowBtn.title = !camReady
-          ? CAMERA_REQUIRED_TOOLTIP
-          : (!hasAnyRef
-            ? "Clear the table and click 'Save empty table' first (or run Auto-Calibrate Table)."
-            : "Briefly blanks the projector, compares against the empty table, and creates editable cutout masks.");
-        scanNowBtn.addEventListener("click", () => void handleRun3dTerrainScan());
+        scanNowBtn.className = "rd-btn rd-btn-primary platform-cutout-scan-cta";
+        if (hasAnyRef) {
+          scanNowBtn.textContent = terrainScanBusy ? "Scanning 3D objects…" : "Scan 3D objects";
+          scanNowBtn.disabled = terrainScanBusy || !camReady;
+          scanNowBtn.title = !camReady
+            ? CAMERA_REQUIRED_TOOLTIP
+            : "Briefly blanks the projector, detects physical 3D objects against the empty table, and creates editable cutout masks.";
+          scanNowBtn.addEventListener("click", () => void handleRun3dTerrainScan());
+        } else {
+          scanNowBtn.textContent = terrainScanBusy ? "Saving empty table…" : "Save empty table first";
+          scanNowBtn.disabled = terrainScanBusy || !camReady;
+          scanNowBtn.title = !camReady
+            ? CAMERA_REQUIRED_TOOLTIP
+            : "Clear 3D objects from the table, then click to save a clean reference photo.";
+          scanNowBtn.addEventListener("click", () => void handleSaveEmptyTableRef());
+        }
+        primaryScanRow.append(scanNowBtn);
 
-        const saveRefBtn = document.createElement("button");
-        saveRefBtn.id = "platform-cutout-save-ref-btn";
-        saveRefBtn.type = "button";
-        saveRefBtn.className = "rd-btn rd-btn-ghost";
-        saveRefBtn.textContent = emptyTableRefInfo.hasSavedRef ? "Update empty table" : "Save empty table";
-        saveRefBtn.disabled = terrainScanBusy || !camReady;
-        saveRefBtn.title = !camReady
-          ? CAMERA_REQUIRED_TOOLTIP
-          : "Clear physical 3D objects from the table, then click to save a clean dark-projector reference photo.";
-        saveRefBtn.addEventListener("click", () => void handleSaveEmptyTableRef());
+        // Compact secondary row: Update empty table + collapsible Options toggle
+        const secondaryRow = document.createElement("div");
+        secondaryRow.className = "platform-cutout-scan-secondary";
 
-        scanBtns.append(scanNowBtn, saveRefBtn);
-
-        const tuneRow = document.createElement("div");
-        tuneRow.className = "platform-compact-chips";
-        const sensLbl = document.createElement("span");
-        sensLbl.className = "platform-field-hint";
-        sensLbl.textContent = "Sensitivity:";
-        tuneRow.append(sensLbl);
-        for (const preset of Object.values(SCAN_SENSITIVITY_PRESETS)) {
-          const sb = document.createElement("button");
-          sb.type = "button";
-          sb.dataset.scanSensitivity = preset.id;
-          sb.className = terrainScanSensitivity === preset.id ? "rd-btn rd-btn-primary" : "rd-btn rd-btn-ghost";
-          sb.textContent = preset.label;
-          sb.addEventListener("click", () => {
-            terrainScanSensitivity = preset.id;
-            renderDashboardPanel();
-          });
-          tuneRow.append(sb);
+        if (hasAnyRef) {
+          const saveRefBtn = document.createElement("button");
+          saveRefBtn.id = "platform-cutout-save-ref-btn";
+          saveRefBtn.type = "button";
+          saveRefBtn.className = "rd-btn rd-btn-ghost";
+          saveRefBtn.textContent = emptyTableRefInfo.hasSavedRef ? "Update empty table" : "Save empty table";
+          saveRefBtn.disabled = terrainScanBusy || !camReady;
+          saveRefBtn.title = !camReady
+            ? CAMERA_REQUIRED_TOOLTIP
+            : "Clear physical 3D objects off the table, then click to refresh the empty-table reference photo.";
+          saveRefBtn.addEventListener("click", () => void handleSaveEmptyTableRef());
+          secondaryRow.append(saveRefBtn);
         }
 
-        const padRow = document.createElement("div");
-        padRow.className = "platform-compact-chips";
-        const padLbl = document.createElement("span");
-        padLbl.className = "platform-field-hint";
-        padLbl.textContent = "Edge pad:";
-        padRow.append(padLbl);
-        for (const mm of SCAN_PADDING_OPTIONS_MM) {
-          const pb = document.createElement("button");
-          pb.type = "button";
-          pb.dataset.scanPaddingMm = String(mm);
-          pb.className = terrainScanPaddingMm === mm ? "rd-btn rd-btn-primary" : "rd-btn rd-btn-ghost";
-          pb.textContent = `${mm} mm`;
-          pb.addEventListener("click", () => {
-            terrainScanPaddingMm = mm;
-            renderDashboardPanel();
-          });
-          padRow.append(pb);
-        }
-        const repBtn = document.createElement("button");
-        repBtn.id = "platform-cutout-scan-replace-btn";
-        repBtn.type = "button";
-        repBtn.className = terrainScanReplacePrevious ? "rd-btn rd-btn-primary" : "rd-btn rd-btn-ghost";
-        repBtn.textContent = terrainScanReplacePrevious ? "Replace old scan" : "Append scan";
-        repBtn.title = "Replace previous 3D scan cutouts (keeps manual brush/rect cutouts) vs append";
-        repBtn.addEventListener("click", () => {
-          terrainScanReplacePrevious = !terrainScanReplacePrevious;
+        const sensPreset = SCAN_SENSITIVITY_PRESETS[terrainScanSensitivity] || SCAN_SENSITIVITY_PRESETS.balanced;
+        const optToggleBtn = document.createElement("button");
+        optToggleBtn.id = "platform-cutout-scan-options-btn";
+        optToggleBtn.type = "button";
+        optToggleBtn.className = terrainScanOptionsOpen ? "rd-btn rd-btn-primary" : "rd-btn rd-btn-ghost";
+        optToggleBtn.setAttribute("aria-expanded", terrainScanOptionsOpen ? "true" : "false");
+        optToggleBtn.textContent = `Options · ${sensPreset.label}${terrainScanPaddingMm > 0 ? ` +${terrainScanPaddingMm}mm` : ""} ${terrainScanOptionsOpen ? "▴" : "▾"}`;
+        optToggleBtn.title = "Fine-tune scan sensitivity, edge margin, or replace vs append behavior";
+        optToggleBtn.addEventListener("click", () => {
+          terrainScanOptionsOpen = !terrainScanOptionsOpen;
           renderDashboardPanel();
         });
-        padRow.append(repBtn);
+        secondaryRow.append(optToggleBtn);
 
-        scanCard.append(scanHead, scanDesc, scanBtns, tuneRow, padRow);
+        scanCard.append(scanHead, primaryScanRow, secondaryRow);
+
+        if (terrainScanOptionsOpen) {
+          const scanOpts = document.createElement("div");
+          scanOpts.id = "platform-cutout-scan-options";
+          scanOpts.className = "platform-cutout-scan-options";
+
+          const tuneRow = document.createElement("div");
+          tuneRow.className = "platform-cutout-scan-opt-row";
+          const sensLbl = document.createElement("span");
+          sensLbl.className = "platform-field-hint";
+          sensLbl.textContent = "Sensitivity";
+          const sensChips = document.createElement("div");
+          sensChips.className = "platform-compact-chips";
+          for (const preset of Object.values(SCAN_SENSITIVITY_PRESETS)) {
+            const sb = document.createElement("button");
+            sb.type = "button";
+            sb.dataset.scanSensitivity = preset.id;
+            sb.className = terrainScanSensitivity === preset.id ? "rd-btn rd-btn-primary" : "rd-btn rd-btn-ghost";
+            sb.textContent = preset.label;
+            sb.addEventListener("click", () => {
+              terrainScanSensitivity = preset.id;
+              renderDashboardPanel();
+            });
+            sensChips.append(sb);
+          }
+          tuneRow.append(sensLbl, sensChips);
+
+          const padRow = document.createElement("div");
+          padRow.className = "platform-cutout-scan-opt-row";
+          const padLbl = document.createElement("span");
+          padLbl.className = "platform-field-hint";
+          padLbl.textContent = "Margin";
+          const padChips = document.createElement("div");
+          padChips.className = "platform-compact-chips";
+          for (const mm of SCAN_PADDING_OPTIONS_MM) {
+            const pb = document.createElement("button");
+            pb.type = "button";
+            pb.dataset.scanPaddingMm = String(mm);
+            pb.className = terrainScanPaddingMm === mm ? "rd-btn rd-btn-primary" : "rd-btn rd-btn-ghost";
+            pb.textContent = mm === 0 ? "Tight" : `+${mm}mm`;
+            pb.title = mm === 0 ? "Tight silhouette matching physical edges (0 mm margin)" : `Expand silhouette outward by ${mm} mm`;
+            pb.addEventListener("click", () => {
+              terrainScanPaddingMm = mm;
+              renderDashboardPanel();
+            });
+            padChips.append(pb);
+          }
+          padRow.append(padLbl, padChips);
+
+          const repLabel = document.createElement("label");
+          repLabel.className = "platform-zoom-live-toggle platform-cutout-scan-replace";
+          repLabel.title = "On: replaces masks from an earlier 3D scan (manual brush/rect cutouts are kept). Off: adds new scanned masks on top.";
+          const repCb = document.createElement("input");
+          repCb.id = "platform-cutout-scan-replace-toggle";
+          repCb.type = "checkbox";
+          repCb.checked = terrainScanReplacePrevious;
+          repCb.addEventListener("change", () => {
+            terrainScanReplacePrevious = repCb.checked;
+            renderDashboardPanel();
+          });
+          const repTxt = document.createElement("span");
+          repTxt.textContent = "Replace previous scan";
+          repLabel.append(repCb, repTxt);
+
+          scanOpts.append(tuneRow, padRow, repLabel);
+          scanCard.append(scanOpts);
+        }
+
         if (terrainScanStatus) {
           const stEl = document.createElement("span");
           stEl.id = "platform-cutout-scan-status";
@@ -5475,8 +5529,11 @@ function openInlineNoteEditor(stampId, { selectAll = false } = {}) {
 
   const areaRect = area.getBoundingClientRect();
   const canvasRect = canvas.getBoundingClientRect();
-  const anchorX = (canvasRect.left - areaRect.left) + st.center[0] * canvasRect.width;
-  const anchorY = (canvasRect.top - areaRect.top) + st.center[1] * canvasRect.height;
+  const ovRect = window.TT_BEAMER_PLATFORM_OVERLAY?.getActiveOverlayStageRectNorm?.() || { x: 0, y: 0, w: 1, h: 1 };
+  const stageU = ovRect.x + st.center[0] * ovRect.w;
+  const stageV = ovRect.y + st.center[1] * ovRect.h;
+  const anchorX = (canvasRect.left - areaRect.left) + stageU * canvasRect.width;
+  const anchorY = (canvasRect.top - areaRect.top) + stageV * canvasRect.height;
 
   const pop = document.createElement("div");
   pop.id = "platform-note-inline-editor";
@@ -6010,7 +6067,7 @@ function wireStageInteractions() {
       closeInlineNoteEditor();
       return;
     }
-    if (pendingMeasureStart || rulerDragStart || aimingStampStart || freehandPoints || fxBrushPoints || cutoutBrushPoints || fogDragStart || mapPanDragStart) {
+    if (pendingMeasureStart || rulerDragStart || aimingStampStart || freehandPoints || fxBrushPoints || cutoutBrushPoints || fogDragStart || stageFullMapDrag) {
       clearPendingMeasure();
       setStatus("Cancelled.");
     } else if (activeTool !== "none") {
@@ -6025,36 +6082,80 @@ function wireStageInteractions() {
   window.addEventListener("resize", () => {
     cachedStageRect = null;
     sidebarMinimapCtrl?.redraw?.();
-    stagePipMinimapCtrl?.redraw?.();
   }, { passive: true });
   window.addEventListener("scroll", () => { cachedStageRect = null; }, { passive: true });
 
-  // Mouse wheel & double-click zoom directly on the main stage when in Pan & Zoom Map mode
+  function hitTestFullMapStageAtClient(clientX, clientY, isTouch = false) {
+    if (!stageFullMapMode || !snapshot?.battlemap?.src) return null;
+    const canvas = document.getElementById("fx-canvas") || document.getElementById("board-image");
+    if (!canvas) return null;
+    const rect = canvas.getBoundingClientRect();
+    if (!rect.width || !rect.height) return null;
+    const rawU = (clientX - rect.left) / rect.width;
+    const rawV = (clientY - rect.top) / rect.height;
+    const layout = window.TT_BEAMER_PLATFORM_OVERLAY?.getStageFullMapLayout?.(rect.width, rect.height);
+    if (!layout?.mapRectNorm || !layout?.winRectNorm) return null;
+    const { mapRectNorm, winRectNorm, box } = layout;
+    const mapU = Math.max(0, Math.min(1, (rawU - mapRectNorm.x) / Math.max(1e-6, mapRectNorm.w)));
+    const mapV = Math.max(0, Math.min(1, (rawV - mapRectNorm.y) / Math.max(1e-6, mapRectNorm.h)));
+
+    const hitRx = (isTouch ? 24 : 15) / Math.max(40, rect.width);
+    const hitRy = (isTouch ? 24 : 15) / Math.max(40, rect.height);
+    const corners = [
+      ["nw", winRectNorm.x, winRectNorm.y],
+      ["ne", winRectNorm.x + winRectNorm.w, winRectNorm.y],
+      ["sw", winRectNorm.x, winRectNorm.y + winRectNorm.h],
+      ["se", winRectNorm.x + winRectNorm.w, winRectNorm.y + winRectNorm.h],
+    ];
+    for (const [key, cx, cy] of corners) {
+      if (Math.abs(rawU - cx) <= hitRx && Math.abs(rawV - cy) <= hitRy) {
+        return { mode: key, mapU, mapV, layout };
+      }
+    }
+    const tableShape = snapshot?.config?.surface?.tableShape ?? null;
+    if (isPointInsideTableShapeInRect(mapU, mapV, box, tableShape)) {
+      return { mode: "pan", mapU, mapV, layout };
+    }
+    if (rawU >= mapRectNorm.x && rawU <= mapRectNorm.x + mapRectNorm.w && rawV >= mapRectNorm.y && rawV <= mapRectNorm.y + mapRectNorm.h) {
+      return { mode: "jump", mapU, mapV, layout };
+    }
+    return null;
+  }
+
+  function cursorForFullMapMode(mode, dragging = false) {
+    if (mode === "nw" || mode === "se") return "nwse-resize";
+    if (mode === "ne" || mode === "sw") return "nesw-resize";
+    if (mode === "pan") return dragging ? "grabbing" : "grab";
+    if (mode === "jump") return "crosshair";
+    return "";
+  }
+
+  // Mouse wheel & double-click zoom directly on the main stage when Full map on stage is active
   stage.addEventListener("wheel", (event) => {
-    if (activeTool !== "map-pan" || !snapshot?.battlemap?.src) return;
-    if (event.target.closest?.(".platform-stage-chrome, .platform-stage-zoom-pip, .platform-fs-dock, .platform-fs-top-bar")) return;
-    const pt = getStageNormPoint(event);
-    if (!pt) return;
+    if (!stageFullMapMode || !snapshot?.battlemap?.src) return;
+    if (event.target.closest?.(".platform-stage-chrome, .platform-fs-dock, .platform-fs-top-bar")) return;
+    const hit = hitTestFullMapStageAtClient(event.clientX, event.clientY, false);
+    if (!hit) return;
     event.preventDefault();
     event.stopPropagation();
     const cur = getEditingBattlemapViewport();
-    const factor = event.deltaY < 0 ? 1.16 : (1 / 1.16);
+    const factor = event.deltaY < 0 ? 1.18 : (1 / 1.18);
     const nextZoom = Math.max(MIN_BATTLEMAP_ZOOM, Math.min(MAX_BATTLEMAP_ZOOM, (Number(cur.zoom) || 1) * factor));
-    const nextVp = zoomViewportAroundStagePoint(cur, nextZoom, pt[0], pt[1], getActiveBattlemapGeometryArgs());
+    const nextVp = zoomViewportAroundMinimapPoint(cur, nextZoom, hit.mapU, hit.mapV, getActiveBattlemapGeometryArgs());
     handleDmViewportChange(nextVp, { commit: true });
   }, { passive: false, capture: true });
 
   stage.addEventListener("dblclick", (event) => {
-    if (activeTool !== "map-pan" || !snapshot?.battlemap?.src) return;
-    if (event.target.closest?.(".platform-stage-chrome, .platform-stage-zoom-pip, .platform-fs-dock, .platform-fs-top-bar")) return;
-    const pt = getStageNormPoint(event);
-    if (!pt) return;
+    if (!stageFullMapMode || activeTool !== "none" || !snapshot?.battlemap?.src) return;
+    if (event.target.closest?.(".platform-stage-chrome, .platform-fs-dock, .platform-fs-top-bar")) return;
+    const hit = hitTestFullMapStageAtClient(event.clientX, event.clientY, false);
+    if (!hit) return;
     event.preventDefault();
     event.stopPropagation();
     const cur = getEditingBattlemapViewport();
     const nextVp = cur.zoom > 1.05
       ? { ...cur, zoom: 1, panX: 0.5, panY: 0.5 }
-      : zoomViewportAroundStagePoint(cur, 2.5, pt[0], pt[1], getActiveBattlemapGeometryArgs());
+      : zoomViewportAroundMinimapPoint(cur, 2.5, hit.mapU, hit.mapV, getActiveBattlemapGeometryArgs());
     handleDmViewportChange(nextVp, { commit: true });
   }, true);
 
@@ -6069,7 +6170,7 @@ function wireStageInteractions() {
   stage.addEventListener("pointerdown", (event) => {
     if (event.button !== 0 && event.pointerType === "mouse") return;
     if (!hasDashboardTools()) return;
-    if (event.target.closest?.(".platform-stage-chrome, .platform-stage-zoom-pip, .platform-fs-dock, .platform-fs-top-bar, .platform-note-inline-editor")) return;
+    if (event.target.closest?.(".platform-stage-chrome, .platform-fs-dock, .platform-fs-top-bar, .platform-note-inline-editor")) return;
     if (inlineNoteEditStampId) {
       const saveBtn = document.getElementById("platform-note-inline-save");
       if (saveBtn) saveBtn.click();
@@ -6085,62 +6186,97 @@ function wireStageInteractions() {
       try { stage.setPointerCapture(event.pointerId); } catch {}
     };
 
-    // 1. Direct pointer manipulation when no drawing tool is active: select, click Note to edit, or drag-to-move placed overlays!
+    // 1. Direct pointer manipulation when no drawing tool is active:
+    //    - In Full-Map Stage view: corner handles resize zoom, stamps/rulers can still be selected/moved,
+    //      dragging inside the table shape pans, and clicking outside jumps the table shape cleanly!
     if (activeTool === "none") {
-      const hit = findObjectAtStagePoint(pt, isTouch ? 1.45 : 1.0);
-      if (!hit) {
+      const fullHit = stageFullMapMode ? hitTestFullMapStageAtClient(event.clientX, event.clientY, isTouch) : null;
+      const isCornerHandle = fullHit && fullHit.mode !== "pan" && fullHit.mode !== "jump";
+      if (!isCornerHandle) {
+        const hit = findObjectAtStagePoint(pt, isTouch ? 1.45 : 1.0);
+        if (hit) {
+          event.stopPropagation();
+          if (isTouch) event.preventDefault();
+          if (hit.kind === "ruler") {
+            selectObject({ kind: "ruler", id: hit.object.id });
+            setStatus("Measurement selected — tap Delete or press Del to remove.");
+          } else if (hit.kind === "stamp") {
+            selectObject({ kind: "stamp", id: hit.object.id });
+            draggingStampId = hit.object.id;
+            draggingStampStartCenter = [...hit.object.center];
+            draggingStampStartPoints = Array.isArray(hit.object.points)
+              ? hit.object.points.map(p => [p[0], p[1]])
+              : null;
+            draggingStampStartRect = Array.isArray(hit.object.rect) ? [...hit.object.rect] : null;
+            draggingStampStartTarget = Array.isArray(hit.object.target) ? [...hit.object.target] : null;
+            draggingStampStartHoles = isCutoutPolyStamp(hit.object)
+              ? getAttachedCutoutHoles(hit.object.id).map(h => ({
+                id: h.id,
+                center: [...h.center],
+                points: Array.isArray(h.points) ? h.points.map(p => [p[0], p[1]]) : [],
+              }))
+              : null;
+            draggingStampOffset = [hit.object.center[0] - pt[0], hit.object.center[1] - pt[1]];
+            draggingStampPointerDownClient = { x: event.clientX, y: event.clientY };
+            syncTouchStageLock();
+            captureStage();
+            setStatus(`Moving ${hit.object.label || "overlay"}…`);
+          }
+          return;
+        }
+      }
+
+      if (fullHit) {
+        event.stopPropagation();
+        if (isTouch) event.preventDefault();
         if (selectedObject) selectObject(null);
+        const geomArgs = getActiveBattlemapGeometryArgs();
+        const curVp = getEditingBattlemapViewport();
+        const curTr = computeBattlemapViewportTransform({
+          ...geomArgs,
+          zoom: curVp.zoom,
+          panX: curVp.panX,
+          panY: curVp.panY,
+        });
+        let startVp = { ...curVp, zoom: curTr.zoom, panX: curTr.panX, panY: curTr.panY };
+        let dragMode = fullHit.mode;
+        if (dragMode === "jump") {
+          const jumped = computeBattlemapViewportTransform({
+            ...geomArgs,
+            zoom: startVp.zoom,
+            panX: fullHit.mapU,
+            panY: fullHit.mapV,
+          });
+          startVp = { ...startVp, panX: jumped.panX, panY: jumped.panY };
+          dragMode = "pan";
+          handleDmViewportChange(startVp, { commit: false });
+        }
+        stageFullMapDrag = {
+          mode: dragMode,
+          startU: fullHit.mapU,
+          startV: fullHit.mapV,
+          startVp,
+          currentVp: startVp,
+          geomArgs,
+          mapRectNorm: fullHit.layout.mapRectNorm,
+        };
+        stageFullMapHoverMode = dragMode;
+        window.TT_BEAMER_PLATFORM_OVERLAY?.setStageFullMapInteraction?.({ hoverMode: dragMode, dragging: true });
+        stage.style.cursor = cursorForFullMapMode(dragMode, true);
+        captureStage();
+        syncTouchStageLock();
+        setStatus(dragMode === "pan"
+          ? (startVp.liveOutput !== false ? "Moving visible table area live on /output/…" : "Framing next table area (/output/ paused)…")
+          : "Resizing zoom window…");
         return;
       }
-      event.stopPropagation();
-      if (isTouch) event.preventDefault();
-      if (hit.kind === "ruler") {
-        selectObject({ kind: "ruler", id: hit.object.id });
-        setStatus("Measurement selected — tap Delete or press Del to remove.");
-      } else if (hit.kind === "stamp") {
-        selectObject({ kind: "stamp", id: hit.object.id });
-        draggingStampId = hit.object.id;
-        draggingStampStartCenter = [...hit.object.center];
-        draggingStampStartPoints = Array.isArray(hit.object.points)
-          ? hit.object.points.map(p => [p[0], p[1]])
-          : null;
-        draggingStampStartRect = Array.isArray(hit.object.rect) ? [...hit.object.rect] : null;
-        draggingStampStartTarget = Array.isArray(hit.object.target) ? [...hit.object.target] : null;
-        draggingStampStartHoles = isCutoutPolyStamp(hit.object)
-          ? getAttachedCutoutHoles(hit.object.id).map(h => ({
-            id: h.id,
-            center: [...h.center],
-            points: Array.isArray(h.points) ? h.points.map(p => [p[0], p[1]]) : [],
-          }))
-          : null;
-        draggingStampOffset = [hit.object.center[0] - pt[0], hit.object.center[1] - pt[1]];
-        draggingStampPointerDownClient = { x: event.clientX, y: event.clientY };
-        syncTouchStageLock();
-        captureStage();
-        setStatus(`Moving ${hit.object.label || "overlay"}…`);
-      }
+
+      if (selectedObject) selectObject(null);
       return;
     }
 
     event.stopPropagation();
     if (isTouch) event.preventDefault();
-
-    // 1b. Direct Battlemap Pan on Main Stage (`activeTool === "map-pan"`)
-    if (activeTool === "map-pan") {
-      if (!snapshot?.battlemap?.src) return;
-      const curVp = getEditingBattlemapViewport();
-      mapPanDragStart = {
-        startPt: pt,
-        startVp: { ...curVp },
-        currentVp: { ...curVp },
-        geomArgs: getActiveBattlemapGeometryArgs(),
-      };
-      captureStage();
-      syncTouchStageLock();
-      syncOverlayViewportPreview();
-      setStatus(curVp.liveOutput !== false ? "Panning battlemap live on /output/…" : "Framing battlemap preview (/output/ paused)…");
-      return;
-    }
 
     const snapBase = findSnapBaseAtPoint(pt, isTouch ? 2.1 : 1.65);
     const snappedPt = snapBase ? [...snapBase.position] : pt;
@@ -6346,15 +6482,42 @@ function wireStageInteractions() {
     const pt = getStageNormPoint(event, { useCachedRect: activeStagePointerId !== null });
     if (!pt) return;
 
-    // 0. Live Battlemap Stage Pan drag
-    if (mapPanDragStart) {
+    // 0. Live Full-Map Stage drag (pan table window OR corner-resize zoom!)
+    if (stageFullMapDrag) {
       if (isTouch) event.preventDefault();
-      const dx = pt[0] - mapPanDragStart.startPt[0];
-      const dy = pt[1] - mapPanDragStart.startPt[1];
-      const nextVp = panViewportByStageDelta(mapPanDragStart.startVp, dx, dy, mapPanDragStart.geomArgs);
-      mapPanDragStart.currentVp = nextVp;
+      const rawPt = getRawStageNormPoint(event, { useCachedRect: true });
+      if (!rawPt) return;
+      const mr = stageFullMapDrag.mapRectNorm;
+      const mapU = Math.max(0, Math.min(1, (rawPt[0] - mr.x) / Math.max(1e-6, mr.w)));
+      const mapV = Math.max(0, Math.min(1, (rawPt[1] - mr.y) / Math.max(1e-6, mr.h)));
+      const nextVp = stageFullMapDrag.mode === "pan"
+        ? panViewportByMinimapDelta(
+          stageFullMapDrag.startVp,
+          mapU - stageFullMapDrag.startU,
+          mapV - stageFullMapDrag.startV,
+          stageFullMapDrag.geomArgs,
+        )
+        : resizeViewportFromMinimapCorner(
+          stageFullMapDrag.startVp,
+          stageFullMapDrag.mode,
+          mapU,
+          mapV,
+          stageFullMapDrag.geomArgs,
+        );
+      stageFullMapDrag.currentVp = nextVp;
       handleDmViewportChange(nextVp, { commit: false });
       return;
+    }
+
+    // 0b. Hover handle highlight & cursor on Full-Map Stage when no drawing tool is active
+    if (stageFullMapMode && activeTool === "none" && !draggingStampId && !isTouch) {
+      const hoverHit = hitTestFullMapStageAtClient(event.clientX, event.clientY, false);
+      const nextHover = hoverHit?.mode || null;
+      if (nextHover !== stageFullMapHoverMode) {
+        stageFullMapHoverMode = nextHover;
+        stage.style.cursor = cursorForFullMapMode(nextHover, false);
+        window.TT_BEAMER_PLATFORM_OVERLAY?.setStageFullMapInteraction?.({ hoverMode: nextHover, dragging: false });
+      }
     }
 
     // 1. Live drag-to-move for selected stamp (including freehand strokes & 3D cutouts with courtyard holes!)
@@ -6670,10 +6833,12 @@ function wireStageInteractions() {
       return;
     }
 
-    // Finish Battlemap Stage Pan drag
-    if (mapPanDragStart) {
-      const drag = mapPanDragStart;
-      mapPanDragStart = null;
+    // Finish Full-Map Stage pan / corner-resize drag
+    if (stageFullMapDrag) {
+      const drag = stageFullMapDrag;
+      stageFullMapDrag = null;
+      window.TT_BEAMER_PLATFORM_OVERLAY?.setStageFullMapInteraction?.({ hoverMode: stageFullMapHoverMode, dragging: false });
+      stage.style.cursor = cursorForFullMapMode(stageFullMapHoverMode, false);
       syncTouchStageLock();
       if (!cancelled && drag.currentVp) {
         handleDmViewportChange(drag.currentVp, { commit: true });
@@ -6908,7 +7073,7 @@ const api = {
   deleteSelectedObject,
   setDashboardLiveCameraMode,
   setDashboardLiveCameraFps,
-  isLocallyMeasuring: () => Boolean(rulerDragStart || pendingMeasureStart || aimingStampStart || freehandPoints || fxBrushPoints || cutoutBrushPoints || erasingStroke || fogDragStart || mapPanDragStart),
+  isLocallyMeasuring: () => Boolean(rulerDragStart || pendingMeasureStart || aimingStampStart || freehandPoints || fxBrushPoints || cutoutBrushPoints || erasingStroke || fogDragStart || stageFullMapDrag),
   isStageToolActive,
   isTouchDrawingActive,
   isWargameDockMode: shouldDockModularTools,
