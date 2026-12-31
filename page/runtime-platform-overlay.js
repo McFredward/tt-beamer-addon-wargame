@@ -3865,7 +3865,10 @@ function drawManualCutouts(c, width, height, output = false) {
 
   // Crisp dashed outlines on Dashboard (bright cyan when selected or actively previewing)
   for (const st of cutouts) {
-    if (isCutoutHoleStamp(st)) continue;
+    if (isCutoutHoleStamp(st)) {
+      drawSingleCutoutShape(c, st, width, height, phys, { strokeStyle: "rgba(148, 163, 184, 0.55)", strokeOnly: true });
+      continue;
+    }
     const isSel = selectedObject?.kind === "stamp" && selectedObject.id === st.id;
     const isPrev = st.id === "preview-stamp";
     if (isCutoutEraseStamp(st)) {

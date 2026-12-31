@@ -545,50 +545,145 @@ function computeGrayCode3dCue(grayCodeData, darkSmall, insideMask = null) {
   const xStartBit = Math.max(0, xBits - xPairsRaw.length);
   const yStartBit = Math.max(0, yBits - yPairsRaw.length);
 
-  const pairSignedDiff = (pFrame, nFrame) => {
+  const pairSignedDiffAndHiLum = (pFrame, nFrame) => {
     const pSmall = (pFrame.width === w && pFrame.height === h) ? pFrame : downsampleRgba(pFrame, Math.max(w, h), w, h);
     const nSmall = (nFrame.width === w && nFrame.height === h) ? nFrame : downsampleRgba(nFrame, Math.max(w, h), w, h);
-    const out = new Float32Array(total);
+    const diff = new Float32Array(total);
+    const hiLum = new Float32Array(total);
     const pr = pSmall.rgba;
     const nr = nSmall.rgba;
     for (let i = 0; i < total; i++) {
       const o = i * 4;
-      const dR = pr[o] - nr[o];
-      const dG = pr[o + 1] - nr[o + 1];
-      const dB = pr[o + 2] - nr[o + 2];
+      const pR = pr[o], pG = pr[o + 1], pB = pr[o + 2];
+      const nR = nr[o], nG = nr[o + 1], nB = nr[o + 2];
+      const dR = pR - nR;
+      const dG = pG - nG;
+      const dB = pB - nB;
       const pMax = Math.max(0, dR, dG, dB);
       const nMax = Math.max(0, -dR, -dG, -dB);
-      out[i] = pMax >= nMax ? pMax : -nMax;
+      let sDiff = pMax >= nMax ? pMax : -nMax;
+      // DLP color-wheel + camera auto-exposure conflict guard:
+      // On bright lamp hotspots, an AE exposure drop on the ON frame can pull the unlit DLP channel
+      // below the OFF frame while the lit channel(s) climb higher. When opposing channel deltas conflict,
+      // `max(pRGB) - max(nRGB)` compares the projector-lit peak channels directly and recovers the true sign!
+      if (pMax > 10 && nMax > 10 && Math.max(pMax, nMax) < Math.min(pMax, nMax) * 3.5) {
+        const dMax = Math.max(pR, pG, pB) - Math.max(nR, nG, nB);
+        if (Math.abs(dMax) >= 8 && ((dMax >= 0) !== (sDiff >= 0))) {
+          sDiff = dMax >= 0 ? pMax : -nMax;
+        }
+      }
+      diff[i] = sDiff;
+      hiLum[i] = 0.299 * Math.max(pR, nR) + 0.587 * Math.max(pG, nG) + 0.114 * Math.max(pB, nB);
     }
-    return out;
+    return { diff, hiLum };
   };
 
-  const xDiffs = xPairsRaw.map(([p, n]) => pairSignedDiff(p, n));
-  const yDiffs = yPairsRaw.map(([p, n]) => pairSignedDiff(p, n));
+  const xRes = xPairsRaw.map(([p, n]) => pairSignedDiffAndHiLum(p, n));
+  const yRes = yPairsRaw.map(([p, n]) => pairSignedDiffAndHiLum(p, n));
+  const xDiffs = xRes.map(r => r.diff);
+  const yDiffs = yRes.map(r => r.diff);
+  const xHiLums = xRes.map(r => r.hiLum);
+  const yHiLums = yRes.map(r => r.hiLum);
 
-  const decodeAxis = (diffs, totalBits, startBit) => {
+  // Per-row bit-plane tear detector: if a single camera frame caught a projector mid-flip rolling-shutter
+  // tear on some rows, that bit-plane's row median |diff| collapses near 0 while sibling planes stay ~150+.
+  // Detect & exclude any torn row-bit automatically so rolling-shutter jitter can NEVER create stripe artifacts!
+  const buildValidBitRows = (diffs) => {
+    const nb = diffs.length;
+    const rowMed = Array.from({ length: nb }, () => new Float32Array(h));
+    const step = Math.max(2, Math.round(w / 64));
+    const vals = [];
+    for (let k = 0; k < nb; k++) {
+      const dk = diffs[k];
+      for (let y = 0; y < h; y++) {
+        vals.length = 0;
+        const row = y * w;
+        for (let x = 4; x < w - 4; x += step) {
+          if (insideMask && !insideMask[row + x]) continue;
+          vals.push(Math.abs(dk[row + x]));
+        }
+        vals.sort((a, b) => a - b);
+        rowMed[k][y] = vals.length ? vals[Math.floor(vals.length * 0.65)] : 0;
+      }
+    }
+    const valid = Array.from({ length: nb }, () => new Uint8Array(h));
+    const peer = new Float32Array(nb);
+    for (let y = 0; y < h; y++) {
+      for (let k = 0; k < nb; k++) peer[k] = rowMed[k][y];
+      peer.sort();
+      const refMed = peer[Math.floor(nb * 0.65)] || 0;
+      const minRowMod = Math.max(12, refMed * 0.28);
+      for (let k = 0; k < nb; k++) {
+        valid[k][y] = (refMed >= 18 && rowMed[k][y] >= minRowMod) ? 1 : 0;
+      }
+    }
+    return valid;
+  };
+
+  const xRowValid = buildValidBitRows(xDiffs);
+  const yRowValid = buildValidBitRows(yDiffs);
+
+  const decodeAxis = (diffs, rowValid, totalBits, startBit) => {
     const used = diffs.length;
     const rawCode = new Int32Array(total);
+    const validMaskBits = new Int32Array(total);
     const medMod = new Float32Array(total);
     const tmp = new Float32Array(used);
-    for (let i = 0; i < total; i++) {
-      let g = 0;
+    for (let y = 0; y < h; y++) {
+      let rowBitMask = 0;
       for (let k = 0; k < used; k++) {
-        const d = diffs[k][i];
-        g = (g << 1) | (d >= 0 ? 1 : 0);
-        tmp[k] = Math.abs(d);
+        if (rowValid[k][y]) rowBitMask |= (1 << (used - 1 - k));
       }
-      tmp.sort();
-      rawCode[i] = startBit === 0 ? grayToBinary(g) : g;
-      medMod[i] = tmp[Math.floor(used / 2)];
+      const row = y * w;
+      for (let x = 0; x < w; x++) {
+        const i = row + x;
+        let g = 0;
+        let cnt = 0;
+        for (let k = 0; k < used; k++) {
+          const d = diffs[k][i];
+          g = (g << 1) | (d >= 0 ? 1 : 0);
+          if (rowValid[k][y]) tmp[cnt++] = Math.abs(d);
+        }
+        if (cnt > 0) {
+          const sl = tmp.subarray(0, cnt);
+          sl.sort();
+          medMod[i] = sl[Math.floor(cnt / 2)];
+        }
+        rawCode[i] = g;
+        validMaskBits[i] = rowBitMask;
+      }
     }
-    return { rawCode, medMod, totalBits, startBit };
+    return { rawCode, validMaskBits, medMod, totalBits, startBit, used };
   };
 
-  const dx = decodeAxis(xDiffs, xBits, xStartBit);
-  const dy = decodeAxis(yDiffs, yBits, yStartBit);
+  const dx = decodeAxis(xDiffs, xRowValid, xBits, xStartBit);
+  const dy = decodeAxis(yDiffs, yRowValid, yBits, yStartBit);
   const cols = 1 << xBits;
   const rows = 1 << yBits;
+
+  // Per-pixel 75th-percentile active projector-lit luminance (`hiLum`) across all untorn Gray-Code pairs.
+  // Physical invariant: ambient room shadows on bare table still reflect full projector white light (`hiLum`
+  // matches bare table), whereas low-albedo physical objects (dark card boxes, black VR visors, dark cylinder
+  // openings/rims) absorb projector light and drop sharply in `hiLum`!
+  const allHiLums = [...xHiLums, ...yHiLums];
+  const allRowValid = [...xRowValid, ...yRowValid];
+  const hiLum = new Float32Array(total);
+  const hiTmp = new Float32Array(allHiLums.length);
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    for (let x = 0; x < w; x++) {
+      const i = row + x;
+      let cnt = 0;
+      for (let k = 0; k < allHiLums.length; k++) {
+        if (allRowValid[k][y]) hiTmp[cnt++] = allHiLums[k][i];
+      }
+      if (cnt > 0) {
+        const sl = hiTmp.subarray(0, cnt);
+        sl.sort();
+        hiLum[i] = sl[Math.min(cnt - 1, Math.floor(cnt * 0.75))];
+      }
+    }
+  }
 
   // Verify overall projector modulation contrast is genuinely valid (rejects closed/blank projector!)
   const sampleMods = [];
@@ -608,17 +703,31 @@ function computeGrayCode3dCue(grayCodeData, darkSmall, insideMask = null) {
   const dropModMask = new Uint8Array(total);
   const flatTableConfirmed = new Uint8Array(total);
 
-  const unwrappedDist = (raw, totalBits, startBit, expIdx) => {
-    if (startBit === 0) return Math.abs(raw - expIdx);
-    const combos = 1 << startBit;
+  // Compare decoded Gray-code bits against expected bin (tolerant to startBit prefix AND any torn row-bit!)
+  const unwrappedDist = (raw, validMask, totalBits, startBit, expIdx) => {
     const lowBits = totalBits - startBit;
-    let best = 1e9;
-    for (let prefix = 0; prefix < combos; prefix++) {
-      const cand = grayToBinary((prefix << lowBits) | raw);
-      const d = Math.abs(cand - expIdx);
-      if (d < best) best = d;
+    const fullLowMask = (1 << lowBits) - 1;
+    if (validMask === fullLowMask) {
+      if (startBit === 0) return Math.abs(grayToBinary(raw) - expIdx);
+      const combos = 1 << startBit;
+      let best = 1e9;
+      for (let prefix = 0; prefix < combos; prefix++) {
+        const cand = grayToBinary((prefix << lowBits) | raw);
+        const d = Math.abs(cand - expIdx);
+        if (d < best) best = d;
+      }
+      return best;
     }
-    return best;
+    // If a bit was dropped on this row due to a rolling-shutter tear, check whether any neighboring
+    // bin within ±1 of expIdx matches all surviving valid bits!
+    if (validMask === 0) return 0;
+    const count = 1 << totalBits;
+    for (let delta = -1; delta <= 1; delta++) {
+      const cIdx = Math.max(0, Math.min(count - 1, expIdx + delta));
+      const cGray = (cIdx ^ (cIdx >> 1)) & fullLowMask;
+      if ((cGray & validMask) === (raw & validMask)) return Math.abs(delta);
+    }
+    return 3; // genuinely disparate across surviving valid bits!
   };
 
   for (let y = 3; y < h - 3; y++) {
@@ -628,22 +737,25 @@ function computeGrayCode3dCue(grayCodeData, darkSmall, insideMask = null) {
       if (insideMask && !insideMask[i]) continue;
       const o = i * 4;
       const expCol = Math.min(cols - 1, Math.floor(((x + 0.5) / w) * cols));
-      const dCol = unwrappedDist(dx.rawCode[i], xBits, xStartBit, expCol);
-      const dRow = unwrappedDist(dy.rawCode[i], yBits, yStartBit, expRow);
+      const dCol = unwrappedDist(dx.rawCode[i], dx.validMaskBits[i], xBits, xStartBit, expCol);
+      const dRow = unwrappedDist(dy.rawCode[i], dy.validMaskBits[i], yBits, yStartBit, expRow);
       const mod = 0.5 * (dx.medMod[i] + dy.medMod[i]);
       const darkMax = Math.max(darkSmall.rgba[o], darkSmall.rgba[o + 1], darkSmall.rgba[o + 2]);
       const avail = Math.max(24, 245 - darkMax);
       const relMod = mod / avail;
 
-      if (relMod < 0.22 || mod < 16) {
+      // Guard bright overexposed lamp hotspots (darkMax >= 210): saturated white table can compress
+      // raw modulation slightly without being a dark shadow!
+      const isBrightTableHotspot = darkMax >= 210 && mod >= 22;
+      if (!isBrightTableHotspot && (relMod < 0.22 || mod < 16)) {
         lowModRaw[i] = 1;
         dropModMask[i] = 1;
       } else if (dCol >= 2 || dRow >= 2) {
         disparityRaw[i] = 1;
         dropModMask[i] = 1;
-      } else if (relMod < 0.58) {
+      } else if (!isBrightTableHotspot && relMod < 0.55) {
         dropModMask[i] = 1;
-      } else if (relMod >= 0.62 && mod >= 24) {
+      } else if ((relMod >= 0.58 && mod >= 24) || (isBrightTableHotspot && mod >= 35)) {
         flatTableConfirmed[i] = 1;
       }
     }
@@ -659,6 +771,7 @@ function computeGrayCode3dCue(grayCodeData, darkSmall, insideMask = null) {
     lowModMask,
     dropModMask,
     flatTableConfirmed,
+    hiLum,
   };
 }
 
@@ -813,6 +926,32 @@ function buildForegroundDiffMask(refSmall, curSmall, {
   const activePatternUsed = Boolean(grayCodeUsed || patternCue?.valid);
   const nearCheckerViol = patternCue?.valid ? patternCue.nearViolationMask : null;
 
+  // Estimate bare-table active projector-lit luminance (`tableHiLum`) from unshadowed z=0 flat-table pixels
+  // so we can cleanly distinguish ambient room shadows on bare table (`hiLum >= 0.78 * tableHiLum`) from
+  // low-albedo physical objects (`hiLum < 0.68 * tableHiLum`, e.g. dark card boxes, VR visors, cylinder rims).
+  let tableHiLum = 0;
+  if (grayCodeUsed && grayCodeCue.hiLum) {
+    const tableHiSamples = [];
+    const fallbackHiSamples = [];
+    for (let y = 4; y < h - 4; y += 2) {
+      for (let x = 4; x < w - 4; x += 2) {
+        const idx = y * w + x;
+        if (!insideMask[idx] || !grayCodeCue.flatTableConfirmed[idx]) continue;
+        const hl = grayCodeCue.hiLum[idx];
+        if (hl <= 0) continue;
+        fallbackHiSamples.push(hl);
+        if (Math.abs(curLum[idx] - refLum[idx]) < 22) {
+          tableHiSamples.push(hl);
+        }
+      }
+    }
+    const src = tableHiSamples.length >= 40 ? tableHiSamples : fallbackHiSamples;
+    if (src.length >= 20) {
+      src.sort((a, b) => a - b);
+      tableHiLum = src[Math.floor(src.length * 0.5)] || 0;
+    }
+  }
+
   // 2. Shift-tolerant perceptual color + texture diff + dual-light cast-shadow suppression
   const shifts = [
     [0, 0], [-1, 0], [1, 0], [0, -1], [0, 1],
@@ -893,8 +1032,13 @@ function buildForegroundDiffMask(refSmall, curSmall, {
       //   - Pixels with verified 3D checkerboard distortion (`nearCheckerViol[idx]`),
       //   - Warm/metallic chromatic barrels (e.g. chrome reflecting warm room, kR > kB with ratioSpread >= 0.075),
       //   - Crisp physical edges (`addedTexture >= 9 || curGrad >= 11`).
+      const hasActiveAlbedo = grayCodeUsed && tableHiLum >= 50 && grayCodeCue.hiLum;
+      const activeAlbedoRatio = hasActiveAlbedo ? (grayCodeCue.hiLum[idx] / tableHiLum) : 1;
+      const isLowAlbedoObject = !nearRefSeam[idx] && hasActiveAlbedo && activeAlbedoRatio < 0.68;
+      const isConfirmedTableAlbedo = hasActiveAlbedo && grayCodeCue.flatTableConfirmed[idx] && activeAlbedoRatio >= 0.78;
       const protectedByStructuredLight = Boolean(
         (grayCodeUsed && grayCodeCue.dropModMask[idx])
+        || isLowAlbedoObject
         || (nearCheckerViol && nearCheckerViol[idx]),
       );
       if (suppressShadows && dl < -4 && lRef > 34 && !protectedByStructuredLight) {
@@ -907,11 +1051,14 @@ function buildForegroundDiffMask(refSmall, curSmall, {
         const isCoolSkylightShadow = kR <= kG + 0.04 && kG <= kB + 0.06 && kR < 0.95 && kG < 0.97 && kB <= 1.26 && ratioSpread < 0.52;
         const isWarmLampShadow = kB <= kG + 0.03 && kG <= kR + 0.04 && allDimmed && lRatio >= 0.50 && ratioSpread < 0.075;
         const isNeutralShadow = allDimmed && ratioSpread < 0.065;
-        const confirmedFlatShadow = grayCodeUsed && grayCodeCue.flatTableConfirmed[idx]
-          && lRatio >= 0.34 && lRatio <= 0.98 && addedTexture < 9 && curGrad[idx] < 11 && chromaDiff < 18;
-        if (confirmedFlatShadow || (lRatio >= preset.shadowRatioMin && lRatio <= 0.98
+        const confirmedFlatShadow = isConfirmedTableAlbedo
+          && lRatio >= 0.16 && lRatio <= 0.98 && addedTexture < 32 && curGrad[idx] < 36
+          && (isNeutralShadow || isCoolSkylightShadow || isWarmLampShadow || chromaDiff < 28);
+        if (confirmedFlatShadow) {
+          d *= 0.04;
+        } else if (lRatio >= preset.shadowRatioMin && lRatio <= 0.98
           && addedTexture < 9 && curGrad[idx] < 11
-          && (isNeutralShadow || isCoolSkylightShadow || isWarmLampShadow))) {
+          && (isNeutralShadow || isCoolSkylightShadow || isWarmLampShadow)) {
           d *= 0.12;
         }
       }
@@ -1145,7 +1292,10 @@ function buildForegroundDiffMask(refSmall, curSmall, {
     for (let k = 0; k < ec.pixels.length; k++) {
       const p = ec.pixels[k];
       if (rawDiffsNoShadow[p] >= enclosedDiffFloor) diffHits++;
-      if (grayCodeUsed && grayCodeCue.flatTableConfirmed[p]) flatConfirmedHits++;
+      if (grayCodeUsed && grayCodeCue.flatTableConfirmed[p]
+        && (!(tableHiLum >= 50 && grayCodeCue.hiLum) || (grayCodeCue.hiLum[p] / tableHiLum) >= 0.76)) {
+        flatConfirmedHits++;
+      }
       if (!touchesCore) {
         const x = p % w;
         const y = (p - x) / w;
@@ -1158,15 +1308,18 @@ function buildForegroundDiffMask(refSmall, curSmall, {
       }
     }
     if (!touchesCore) continue;
-    // If Gray-Code physically proves this enclosed area is open flat z=0 table (e.g. hollow fortress courtyard!),
-    // keep it OPEN unless it's a tiny < 24px pinhole.
-    if (grayCodeUsed && ec.area > maxSpecularPocketPx && (flatConfirmedHits / Math.max(1, ec.area)) >= 0.65) {
+    // If Gray-Code physically proves this enclosed area is a genuinely open flat z=0 table opening
+    // (at least ~1.1 in² / ~28mm miniature-base sized, e.g. hollow fortress courtyard or open VR headset
+    // strap interior), NEVER fill it solid — keep it OPEN so projector light shines cleanly through!
+    const minOpenTableHolePx = Math.max(24, Math.round(total * 0.00075));
+    if (grayCodeUsed && ec.area >= minOpenTableHolePx && (flatConfirmedHits / Math.max(1, ec.area)) >= 0.35) {
       continue;
     }
-    const isSmallSpecularPocket = ec.area <= maxSpecularPocketPx;
+    const isSmallSpecularPocket = ec.area <= maxSpecularPocketPx && (!grayCodeUsed || ec.area < minOpenTableHolePx);
+    const isTinyPinhole = ec.area <= 18;
     const isSolidDiffSurface = (diffHits / Math.max(1, ec.area)) >= 0.40;
-    const isNonFlatEnclosed3d = grayCodeUsed && (flatConfirmedHits / Math.max(1, ec.area)) < 0.25;
-    if (isSmallSpecularPocket || isSolidDiffSurface || isNonFlatEnclosed3d) {
+    const isNonFlatEnclosed3d = grayCodeUsed && ec.area <= maxSpecularPocketPx && (flatConfirmedHits / Math.max(1, ec.area)) < 0.15 && (diffHits / Math.max(1, ec.area)) >= 0.25;
+    if (isTinyPinhole || isSmallSpecularPocket || isSolidDiffSurface || isNonFlatEnclosed3d) {
       for (let k = 0; k < ec.pixels.length; k++) {
         bridged[ec.pixels[k]] = 1;
         filledFromEnclosed[ec.pixels[k]] = 1;
@@ -1374,7 +1527,7 @@ export function scan3dTerrainCutoutsFromFrames(emptyFrame, currentFrame, {
   paddingMm = 0,
   minSpanIn = 0.75,
   minAreaIn2 = 0.6,
-  minHoleAreaIn2 = 0.85,
+  minHoleAreaIn2 = 1.15,
   maxAreaFraction = 0.72,
   maxRegions = 36,
   maxDim = 560,

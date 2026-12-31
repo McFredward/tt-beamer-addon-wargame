@@ -167,6 +167,69 @@ async function fetchRectifiedLiveFrame(boardId, calMap, {
   return { width: outW, height: outH, rgba: ctx.getImageData(0, 0, outW, outH).data, sequence: raw.sequence, rectified: false };
 }
 
+// Compare two rectified frames using per-pixel peak channel `max(R, G, B)` so single-chip DLP
+// color-wheel rainbow banding (which shifts R/G/B hues between frames while keeping peak brightness
+// stable) never triggers false instability, while real pattern flips and rolling-shutter tears stand out!
+function framePeakMeanAbsDiff(a, b) {
+  if (!a?.rgba || !b?.rgba || a.width !== b.width || a.height !== b.height) return 999;
+  const w = a.width;
+  const h = a.height;
+  const stepX = Math.max(4, Math.floor(w / 36));
+  const stepY = Math.max(4, Math.floor(h / 20));
+  let sum = 0;
+  let cnt = 0;
+  const ar = a.rgba;
+  const br = b.rgba;
+  for (let y = 4; y < h - 4; y += stepY) {
+    const row = y * w;
+    for (let x = 4; x < w - 4; x += stepX) {
+      const o = (row + x) * 4;
+      const aMax = Math.max(ar[o], ar[o + 1], ar[o + 2]);
+      const bMax = Math.max(br[o], br[o + 1], br[o + 2]);
+      sum += Math.abs(aMax - bMax);
+      cnt++;
+    }
+  }
+  return cnt ? sum / cnt : 0;
+}
+
+// Capture a tear-free settled rectified frame after switching projector pattern:
+// waits initial settleMs, then grabs consecutive camera frames until two consecutive frames agree
+// in peak brightness (zero mid-flip rolling-shutter tear!) and changed from prevFrame (zero WebRTC lag!).
+async function captureSettledRectifiedFrame(boardId, calMap, {
+  afterSeq = 0,
+  settleMs = 220,
+  outWidth = 560,
+  outHeight = null,
+  physicalSize = null,
+  cachedLutRef = null,
+  prevFrame = null,
+  expectChange = false,
+} = {}) {
+  await sleep(settleMs);
+  let curSeq = afterSeq;
+  let prevSample = null;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const f = await fetchRectifiedLiveFrame(boardId, calMap, {
+      afterSeq: curSeq,
+      outWidth,
+      outHeight,
+      physicalSize,
+      cachedLutRef,
+    });
+    curSeq = (Number(f.sequence) || curSeq) + 1;
+    if (prevSample) {
+      const stabDiff = framePeakMeanAbsDiff(prevSample, f);
+      const changed = !expectChange || !prevFrame || framePeakMeanAbsDiff(prevFrame, f) >= 9;
+      if (stabDiff <= 14 && changed) {
+        return f;
+      }
+    }
+    prevSample = f;
+  }
+  return prevSample;
+}
+
 async function setProjectorScanPattern(boardId, mode, extra = {}) {
   return fetchJson("/api/platform/scan/pattern", {
     method: "POST",
@@ -282,15 +345,17 @@ export async function runOneShot3dTerrainScan(boardId, {
         const totalSteps = 1 + (xBits - 1) * 2 + (yBits - 1) * 2; // 23 frames (~6s)
         let step = 1;
         onProgress(`Scanning 3D patterns (${step} / ${totalSteps})…`);
-        await sleep(360);
-        darkFrame = await fetchRectifiedLiveFrame(boardId, calMap, {
+        darkFrame = await captureSettledRectifiedFrame(boardId, calMap, {
           afterSeq: (Number(darkWg.frameSequence) || 0) + 1,
+          settleMs: 320,
           outWidth: emptyFrame.width,
           outHeight: emptyFrame.height,
           physicalSize: phys,
           cachedLutRef,
+          expectChange: false,
         });
 
+        let lastCapturedFrame = darkFrame;
         const xPairs = [];
         for (let bit = 1; bit < xBits; bit++) {
           const pair = [];
@@ -298,14 +363,17 @@ export async function runOneShot3dTerrainScan(boardId, {
             step++;
             onProgress(`Scanning 3D patterns (${step} / ${totalSteps})…`);
             const p = await setWargameScanPattern(boardId, { mode: "gray-code", axis: "x", bits: xBits, bit, invert });
-            await sleep(260);
-            const f = await fetchRectifiedLiveFrame(boardId, calMap, {
+            const f = await captureSettledRectifiedFrame(boardId, calMap, {
               afterSeq: (Number(p?.frameSequence) || 0) + 1,
+              settleMs: 220,
               outWidth: emptyFrame.width,
               outHeight: emptyFrame.height,
               physicalSize: phys,
               cachedLutRef,
+              prevFrame: lastCapturedFrame,
+              expectChange: true,
             });
+            lastCapturedFrame = f;
             pair.push(f);
           }
           xPairs.push(pair);
@@ -318,14 +386,17 @@ export async function runOneShot3dTerrainScan(boardId, {
             step++;
             onProgress(`Scanning 3D patterns (${step} / ${totalSteps})…`);
             const p = await setWargameScanPattern(boardId, { mode: "gray-code", axis: "y", bits: yBits, bit, invert });
-            await sleep(260);
-            const f = await fetchRectifiedLiveFrame(boardId, calMap, {
+            const f = await captureSettledRectifiedFrame(boardId, calMap, {
               afterSeq: (Number(p?.frameSequence) || 0) + 1,
+              settleMs: 220,
               outWidth: emptyFrame.width,
               outHeight: emptyFrame.height,
               physicalSize: phys,
               cachedLutRef,
+              prevFrame: lastCapturedFrame,
+              expectChange: true,
             });
+            lastCapturedFrame = f;
             pair.push(f);
           }
           yPairs.push(pair);

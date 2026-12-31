@@ -494,3 +494,112 @@ test("multi-pattern Complementary Gray Code detects table-colored mirror cylinde
     assert.equal(pointInPoly([56 / w, 68 / h], fort.holes[0]), true, `Courtyard center must be inside interior hole on '${sens}'`);
   }
 });
+
+test("Gray-Code tear immunity, DLP hotspot guard, shadowed VR-like interior hole, and flat dark card box", () => {
+  const w = 280;
+  const h = 160;
+  const renderFrame = (fn) => {
+    const out = makeFrame(w, h, [0, 0, 0]);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const [r, g, b] = fn(x, y);
+        const o = (y * w + x) * 4;
+        out.rgba[o] = r;
+        out.rgba[o + 1] = g;
+        out.rgba[o + 2] = b;
+      }
+    }
+    return out;
+  };
+  const empty = renderFrame((x, y) => {
+    // Bright lamp hotspot on bottom-left (like ceiling lamp glare)
+    const dHot = Math.hypot(x - 32, y - 126);
+    const boost = dHot < 34 ? Math.round(35 * (1 - dHot / 34)) : 0;
+    const base = Math.min(238, 198 + boost);
+    return [base, base, Math.max(185, base - 4)];
+  });
+
+  // Object 1: Hollow VR-like dark ring on bottom-left (x=54..136, y=82..148) with thick dark strap wall
+  // and an OPEN interior (x=72..118, y=98..132) that sits inside a DEEP cool cast room shadow (`dark ~ 66`),
+  // plus a sharp cast shadow outside to the right (x=137..156, y=92..144).
+  const inVrOuter = (x, y) => x >= 54 && x <= 136 && y >= 82 && y <= 148;
+  const inVrHole = (x, y) => x >= 72 && x <= 118 && y >= 98 && y <= 132;
+  const inVrSolid = (x, y) => inVrOuter(x, y) && !inVrHole(x, y);
+  const inVrOuterShadow = (x, y) => x > 136 && x <= 156 && y >= 92 && y <= 144;
+
+  // Object 2: Thin flat dark Magic-card-like box (x=178..214, y=38..84) at z=0 (no Gray-Code disparity,
+  // low surface albedo under projector white light!).
+  const inCardBox = (x, y) => x >= 178 && x <= 214 && y >= 38 && y <= 84;
+
+  const dark = renderFrame((x, y) => {
+    const o = (y * w + x) * 4;
+    const br = empty.rgba[o], bg = empty.rgba[o + 1], bb = empty.rgba[o + 2];
+    if (inVrSolid(x, y)) return [28, 32, 30];
+    if (inCardBox(x, y)) return [38, 50, 66]; // dark bluish card box
+    if (inVrHole(x, y)) return [Math.round(br * 0.34), Math.round(bg * 0.38), Math.round(bb * 0.44)]; // deep cast room shadow on open table!
+    if (inVrOuterShadow(x, y)) return [Math.round(br * 0.32), Math.round(bg * 0.37), Math.round(bb * 0.44)];
+    return [br, bg, bb];
+  });
+
+  const xBits = 7;
+  const yBits = 6;
+  const renderBitFrame = (axis, bits, bitIdx, invert) => {
+    const count = 1 << bits;
+    const shift = bits - 1 - bitIdx;
+    return renderFrame((x, y) => {
+      const o = (y * w + x) * 4;
+      const dr = dark.rgba[o], dg = dark.rgba[o + 1], db = dark.rgba[o + 2];
+      // Simulate mid-flip rolling-shutter tear on x bit 5 across top 45% of rows (both pos & neg see mid-gray!)
+      if (axis === "x" && bitIdx === 5 && y < Math.floor(h * 0.45)) {
+        return [Math.min(255, Math.round(dr * 0.55 + 75)), Math.min(255, Math.round(dg * 0.55 + 75)), Math.min(255, Math.round(db * 0.55 + 75))];
+      }
+      // 3D disparity only on solid VR walls (NOT on open VR interior hole, NOT on outer shadow, NOT on flat card box!)
+      const sx = inVrSolid(x, y) ? Math.min(w - 1, x + 16) : x;
+      const bin = axis === "x"
+        ? Math.min(count - 1, Math.floor(((sx + 0.5) / w) * count))
+        : Math.min(count - 1, Math.floor(((y + 0.5) / h) * count));
+      const gray = bin ^ (bin >> 1);
+      const on = Boolean((gray >> shift) & 1) !== invert;
+
+      // Simulate DLP yellow band + camera AE drop on bright left hotspot for x bit 1 invert=true (opposing B delta!)
+      if (axis === "x" && bitIdx === 1 && x < 50 && y >= 100 && y <= 145) {
+        if (!on) return [228, 199, 181];
+        return [250, 226, 126];
+      }
+      if (!on) return [Math.round(dr * 0.55), Math.round(dg * 0.55), Math.round(db * 0.55)];
+      // Low-albedo dark physical objects absorb projector light (hiLum ~ 55-105),
+      // while bare table (INCLUDING deep shadowed VR hole & outer shadow!) reflects full projector white (~235)!
+      if (inVrSolid(x, y)) return [52, 56, 54];
+      if (inCardBox(x, y)) return [78, 92, 148];
+      return [Math.min(255, Math.round(dr * 0.35 + 195)), Math.min(255, Math.round(dg * 0.35 + 200)), Math.min(255, Math.round(db * 0.35 + 210))];
+    });
+  };
+
+  const xPairs = [];
+  for (let bit = 1; bit < xBits; bit++) {
+    xPairs.push([renderBitFrame("x", xBits, bit, false), renderBitFrame("x", xBits, bit, true)]);
+  }
+  const yPairs = [];
+  for (let bit = 1; bit < yBits; bit++) {
+    yPairs.push([renderBitFrame("y", yBits, bit, false), renderBitFrame("y", yBits, bit, true)]);
+  }
+
+  for (const sens of ["low", "balanced", "high"]) {
+    const res = scan3dTerrainCutoutsFromFrames(empty, dark, {
+      physicalSize: { width: 59.2, height: 31.9, unit: "in" },
+      grayCodeData: { xBits, yBits, xPairs, yPairs },
+      paddingMm: 0,
+      sensitivity: sens,
+    });
+    assert.equal(res.meta.grayCodeUsed, true);
+    assert.equal(res.regions.length, 2, `Expected exact 2 objects (VR ring + card box, zero torn-row/hotspot/shadow artifacts) on '${sens}', got ${res.regions.length}`);
+    const vr = res.regions.find(r => r.boundsNorm[0] < 0.4);
+    const card = res.regions.find(r => r.boundsNorm[0] > 0.5);
+    assert.ok(vr && card, `Both VR ring and card box must be detected on '${sens}'`);
+    assert.ok(vr.holes.length >= 1, `Deep-shadowed open table inside VR ring must remain OPEN as a hole on '${sens}'`);
+    assert.equal(pointInPoly([95 / w, 115 / h], vr.holes[0]), true, `VR interior hole center must be open on '${sens}'`);
+    assert.equal(pointInPoly([146 / w, 118 / h], vr.outer), false, `Sharp cast shadow right of VR ring must NOT be masked on '${sens}'`);
+    assert.equal(card.holes.length, 0, `Flat low-albedo dark card box must stay 100% solid with 0 holes on '${sens}'`);
+    assert.equal(pointInPoly([196 / w, 61 / h], card.outer), true, `Card box center must be solidly masked on '${sens}'`);
+  }
+});
