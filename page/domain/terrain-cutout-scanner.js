@@ -25,9 +25,21 @@ function toInches(value, unit = "in") {
 }
 
 export const SCAN_SENSITIVITY_PRESETS = Object.freeze({
-  low: Object.freeze({ id: "low", label: "Low", noiseMult: 5.4, minCut: 34, supportRatio: 0.80, chromaWeight: 1.05, shadowRatioMin: 0.46 }),
-  balanced: Object.freeze({ id: "balanced", label: "Balanced", noiseMult: 4.6, minCut: 28, supportRatio: 0.80, chromaWeight: 1.15, shadowRatioMin: 0.48 }),
-  high: Object.freeze({ id: "high", label: "High", noiseMult: 3.3, minCut: 19, supportRatio: 0.76, chromaWeight: 1.35, shadowRatioMin: 0.56 }),
+  low: Object.freeze({
+    id: "low", label: "Low",
+    noiseMult: 5.0, minCut: 32, supportRatio: 0.78, chromaWeight: 1.05,
+    shadowRatioMin: 0.40, minBoundaryEdgeP70: 11.0, minEdgeFrac: 0.35,
+  }),
+  balanced: Object.freeze({
+    id: "balanced", label: "Balanced",
+    noiseMult: 4.1, minCut: 24, supportRatio: 0.76, chromaWeight: 1.15,
+    shadowRatioMin: 0.41, minBoundaryEdgeP70: 9.0, minEdgeFrac: 0.30,
+  }),
+  high: Object.freeze({
+    id: "high", label: "High",
+    noiseMult: 3.2, minCut: 18, supportRatio: 0.74, chromaWeight: 1.30,
+    shadowRatioMin: 0.39, minBoundaryEdgeP70: 7.5, minEdgeFrac: 0.28,
+  }),
 });
 
 export const SCAN_PADDING_OPTIONS_MM = Object.freeze([0, 2, 4, 6]);
@@ -255,19 +267,17 @@ function solveLinearSystem(A, b) {
   return M.map(row => row[n]);
 }
 
-function evalCubicBasis(u, v) {
-  const u2 = u * u;
-  const v2 = v * v;
-  return [1, u, v, u2, u * v, v2, u2 * u, u2 * v, u * v2, v2 * v];
+function evalQuadBasis(u, v) {
+  return [1, u, v, u * u, u * v, v * v];
 }
 
-// Robust IRLS smooth 2D polynomial illumination ratio field per RGB channel.
+// Robust IRLS smooth 2D quadratic illumination ratio field per RGB channel (6 terms).
 // Eliminates spatial daylight/window shifts, overhead lamp hotspots, and camera AWB drift
-// while staying strictly locked onto the bare table (cannot fit localized 3D terrain pieces).
+// while remaining globally stiff so even heavily occluded table quadrants never extrapolate/overshoot.
 function fitSpatialIlluminationField(refSmall, curSmall, insideMask) {
   const w = refSmall.width;
   const h = refSmall.height;
-  const k = 10;
+  const k = 6;
   const samples = [];
   const step = Math.max(2, Math.round(Math.min(w, h) / 68));
   for (let y = 3; y < h - 3; y += step) {
@@ -282,7 +292,7 @@ function fitSpatialIlluminationField(refSmall, curSmall, insideMask) {
       if (rr < 22 || rg < 22 || rb < 22 || rr > 250 || rg > 250 || rb > 250) continue;
       const u = (x + 0.5) / w - 0.5;
       samples.push({
-        b: evalCubicBasis(u, v),
+        b: evalQuadBasis(u, v),
         r: curSmall.rgba[off] / rr,
         g: curSmall.rgba[off + 1] / rg,
         bl: curSmall.rgba[off + 2] / rb,
@@ -291,11 +301,11 @@ function fitSpatialIlluminationField(refSmall, curSmall, insideMask) {
       });
     }
   }
-  if (samples.length < 48) return null;
+  if (samples.length < 40) return null;
 
-  let cR = new Array(k).fill(0); cR[0] = 1;
-  let cG = new Array(k).fill(0); cG[0] = 1;
-  let cB = new Array(k).fill(0); cB[0] = 1;
+  let cR = [1, 0, 0, 0, 0, 0];
+  let cG = [1, 0, 0, 0, 0, 0];
+  let cB = [1, 0, 0, 0, 0, 0];
 
   for (let iter = 0; iter < 5; iter++) {
     const fitChannel = (key) => {
@@ -312,8 +322,8 @@ function fitSpatialIlluminationField(refSmall, curSmall, insideMask) {
         }
       }
       for (let i = 0; i < k; i++) {
-        // Gentle ridge penalty on cubic terms keeps field smooth near corners & edges
-        A[i][i] += i >= 6 ? 2e-2 : 1e-4;
+        // Gentle ridge regularization on quadratic terms prevents edge overshoot under heavy occlusion
+        A[i][i] += i >= 3 ? 2e-3 : 1e-4;
         for (let j = 0; j < i; j++) A[i][j] = A[j][i];
       }
       return solveLinearSystem(A, rhs);
@@ -538,10 +548,10 @@ function buildForegroundDiffMask(refSmall, curSmall, {
       let gg = fallbackGainG;
       let gb = fallbackGainB;
       if (field) {
-        const bv = evalCubicBasis(u, v);
+        const bv = evalQuadBasis(u, v);
         const { cR, cG, cB } = field;
         let r = 0, g = 0, b = 0;
-        for (let i = 0; i < 10; i++) {
+        for (let i = 0; i < 6; i++) {
           r += cR[i] * bv[i];
           g += cG[i] * bv[i];
           b += cB[i] * bv[i];
@@ -568,9 +578,21 @@ function buildForegroundDiffMask(refSmall, curSmall, {
   for (let y = 1; y < h - 1; y++) {
     for (let x = 1; x < w - 1; x++) {
       const idx = y * w + x;
-      // Central-difference gradient magnitude (per-pixel slope)
+      // Central-difference vector RGB + luminance gradient magnitude (catches isoluminant color edges too)
       refGrad[idx] = 0.5 * Math.hypot(refLum[idx + 1] - refLum[idx - 1], refLum[idx + w] - refLum[idx - w]);
-      curGrad[idx] = 0.5 * Math.hypot(curLum[idx + 1] - curLum[idx - 1], curLum[idx + w] - curLum[idx - w]);
+      const oL = (idx - 1) * 4;
+      const oR = (idx + 1) * 4;
+      const oU = (idx - w) * 4;
+      const oD = (idx + w) * 4;
+      const gxR = curSmall.rgba[oR] - curSmall.rgba[oL];
+      const gxG = curSmall.rgba[oR + 1] - curSmall.rgba[oL + 1];
+      const gxB = curSmall.rgba[oR + 2] - curSmall.rgba[oL + 2];
+      const gyR = curSmall.rgba[oD] - curSmall.rgba[oU];
+      const gyG = curSmall.rgba[oD + 1] - curSmall.rgba[oU + 1];
+      const gyB = curSmall.rgba[oD + 2] - curSmall.rgba[oU + 2];
+      const lGrad = 0.5 * Math.hypot(curLum[idx + 1] - curLum[idx - 1], curLum[idx + w] - curLum[idx - w]);
+      const cGrad = 0.5 * Math.sqrt((gxR * gxR + gxG * gxG + gxB * gxB + gyR * gyR + gyG * gyG + gyB * gyB) / 3);
+      curGrad[idx] = Math.max(lGrad, cGrad);
     }
   }
 
@@ -597,6 +619,7 @@ function buildForegroundDiffMask(refSmall, curSmall, {
 
   const diffs = new Float32Array(total);
   const rawDiffsNoShadow = new Float32Array(total);
+  const addedEdgeArr = new Float32Array(total);
   const sampleDiffs = [];
 
   for (let y = 0; y < h; y++) {
@@ -646,35 +669,36 @@ function buildForegroundDiffMask(refSmall, curSmall, {
 
       let d = Math.max(rgbDist, Math.abs(dl) * 0.85 + chromaDiff * preset.chromaWeight);
       const addedTexture = Math.max(0, curGrad[idx] - maxRefG * 1.15);
-      if (addedTexture > 11) {
-        d = Math.max(d, addedTexture * 1.15);
+      addedEdgeArr[idx] = addedTexture;
+      if (addedTexture > 10) {
+        d = Math.max(d, addedTexture * 1.25);
       }
       rawDiffsNoShadow[idx] = d;
 
-      // Suppress smooth subtle lamp specular brightening lobes on bare table (lRatio <= 1.17, zero texture)
+      // Suppress smooth subtle lamp specular brightening lobes on bare table (lRatio <= 1.18, zero texture)
       if (suppressShadows && dl > 4 && lRef > 50) {
         const lRatio = lCur / Math.max(1, lRef);
-        if (lRatio <= 1.17 && addedTexture < 8 && chromaDiff < 10) {
-          d *= 0.25;
+        if (lRatio <= 1.18 && addedTexture < 8 && chromaDiff < 12) {
+          d *= 0.22;
         }
       }
 
       // Physics-based smooth cast-shadow suppression:
-      // Rejects neutral shadows AND dual-light shadows (warm ceiling lamp blocked -> lit by cool skylight)
-      // while preserving dark objects (lRatio < shadowRatioMin), colored objects, and sharp object edges!
-      if (suppressShadows && dl < -5 && lRef > 36) {
+      // Rejects neutral shadows AND deep dual-light shadows (warm ceiling lamp blocked -> lit by cool skylight,
+      // including slight blue ambient scatter kB <= 1.26) while keeping real neutral/warm 3D walls & crisp edges!
+      if (suppressShadows && dl < -4 && lRef > 34) {
         const lRatio = lCur / Math.max(1, lRef);
         const kR = cr / Math.max(12, rr);
         const kG = cg / Math.max(12, rg);
         const kB = cb / Math.max(12, rb);
         const ratioSpread = Math.max(kR, kG, kB) - Math.min(kR, kG, kB);
         const allDimmed = kR < 0.99 && kG < 0.99 && kB < 0.99;
-        const monotonicTemp = (kR <= kG + 0.03 && kG <= kB + 0.03) || (kB <= kG + 0.03 && kG <= kR + 0.03);
-        const isSmoothPenumbra = allDimmed && lRatio >= preset.shadowRatioMin && lRatio <= 0.97
-          && addedTexture < 10 && curGrad[idx] < 13
-          && (ratioSpread < 0.18 || (monotonicTemp && ratioSpread < 0.34));
-        if (isSmoothPenumbra) {
-          d *= 0.14;
+        const isCoolSkylightShadow = kR <= kG + 0.04 && kG <= kB + 0.06 && kR < 0.95 && kG < 0.97 && kB <= 1.26 && ratioSpread < 0.52;
+        const isWarmLampShadow = kB <= kG + 0.04 && kG <= kR + 0.05 && allDimmed && ratioSpread < 0.13;
+        const isNeutralShadow = allDimmed && ratioSpread < 0.16;
+        if (lRatio >= preset.shadowRatioMin && lRatio <= 0.98 && addedTexture < 9 && curGrad[idx] < 11
+          && (isNeutralShadow || isCoolSkylightShadow || isWarmLampShadow)) {
+          d *= 0.12;
         }
       }
 
@@ -785,12 +809,17 @@ function buildForegroundDiffMask(refSmall, curSmall, {
     }
   }
 
-  // 6. Enclosed flat-top restoration:
-  // If a real object has a crisp outer perimeter enclosing a smooth flat surface (e.g. flat gray
-  // plastic panel or smooth roof suppressed by shadow filter), restore ONLY enclosed interior pixels
-  // that genuinely differ from the empty table (rawDiffsNoShadow >= supportCut).
-  // Real hollow courtyards show empty table (rawDiffsNoShadow < supportCut) -> courtyards stay OPEN!
-  const edgeClosed = morphRect(morphRect(bridged, w, h, 1, true), w, h, 1, false);
+  // 6. Enclosed flat-top / smooth-wall restoration:
+  // Use crisp perimeter edges alongside `bridged` to close loops around smooth reflective/flat
+  // 3D surfaces (brushed metal cylinders, flat plastic roofs), then fill ONLY enclosed pixels that
+  // genuinely differ from the empty table (rawDiffsNoShadow >= supportCut). Open courtyards stay OPEN!
+  const wallEdgeMask = new Uint8Array(total);
+  for (let i = 0; i < total; i++) {
+    if (bridged[i] || (insideMask[i] && addedEdgeArr[i] >= 10.5 && rawDiffsNoShadow[i] >= supportCut * 0.85)) {
+      wallEdgeMask[i] = 1;
+    }
+  }
+  const edgeClosed = morphRect(morphRect(wallEdgeMask, w, h, 1, true), w, h, 1, false);
   const ext = new Uint8Array(total);
   qh = 0;
   qt = 0;
@@ -814,16 +843,46 @@ function buildForegroundDiffMask(refSmall, curSmall, {
     if (y > 0 && !edgeClosed[i - w] && !ext[i - w]) { ext[i - w] = 1; q[qt++] = i - w; }
     if (y + 1 < h && !edgeClosed[i + w] && !ext[i + w]) { ext[i + w] = 1; q[qt++] = i + w; }
   }
+  // Fill ONLY enclosed interior pockets that both genuinely differ from the empty table AND touch
+  // an already-seeded `bridged` object (so smooth cylinder barrels & flat roofs fill cleanly, while
+  // standalone shadow rectangles with zero core pixels can never spawn false cutouts!).
+  const enclosedCand = new Uint8Array(total);
   for (let i = 0; i < total; i++) {
     if (insideMask[i] && !edgeClosed[i] && !ext[i] && rawDiffsNoShadow[i] >= supportCut) {
-      bridged[i] = 1;
+      enclosedCand[i] = 1;
     }
+  }
+  const fillVis = new Uint8Array(total);
+  qh = 0;
+  qt = 0;
+  for (let i = 0; i < total; i++) {
+    if (!enclosedCand[i]) continue;
+    const x = i % w;
+    const y = (i - x) / w;
+    const touchesCore = (x > 0 && bridged[i - 1]) || (x + 1 < w && bridged[i + 1])
+      || (y > 0 && bridged[i - w]) || (y + 1 < h && bridged[i + w])
+      || (x > 1 && bridged[i - 2]) || (x + 2 < w && bridged[i + 2])
+      || (y > 1 && bridged[i - 2 * w]) || (y + 2 < h && bridged[i + 2 * w]);
+    if (touchesCore) {
+      fillVis[i] = 1;
+      bridged[i] = 1;
+      q[qt++] = i;
+    }
+  }
+  while (qh < qt) {
+    const i = q[qh++];
+    const x = i % w;
+    const y = (i - x) / w;
+    if (x > 0 && enclosedCand[i - 1] && !fillVis[i - 1]) { fillVis[i - 1] = 1; bridged[i - 1] = 1; q[qt++] = i - 1; }
+    if (x + 1 < w && enclosedCand[i + 1] && !fillVis[i + 1]) { fillVis[i + 1] = 1; bridged[i + 1] = 1; q[qt++] = i + 1; }
+    if (y > 0 && enclosedCand[i - w] && !fillVis[i - w]) { fillVis[i - w] = 1; bridged[i - w] = 1; q[qt++] = i - w; }
+    if (y + 1 < h && enclosedCand[i + w] && !fillVis[i + w]) { fillVis[i + w] = 1; bridged[i + w] = 1; q[qt++] = i + w; }
   }
 
   // Tight morphology: Open(1) removes stray spikes, Close(1) fills 1px pinholes without bloating masks
   let clean = morphRect(morphRect(bridged, w, h, 1, false), w, h, 1, true);
   clean = morphRect(morphRect(clean, w, h, 1, true), w, h, 1, false);
-  return { mask: clean, nearRefSeam, threshold: coreCut, activePatternUsed, gainR, gainG, gainB };
+  return { mask: clean, nearRefSeam, addedEdgeArr, preset, threshold: coreCut, activePatternUsed, gainR, gainG, gainB };
 }
 
 function extractConnectedComponents(mask, w, h) {
@@ -996,7 +1055,7 @@ export function scan3dTerrainCutoutsFromFrames(emptyFrame, currentFrame, {
   sensitivity = "balanced",
   paddingMm = 0,
   minSpanIn = 0.75,
-  minAreaIn2 = 0.45,
+  minAreaIn2 = 0.6,
   minHoleAreaIn2 = 0.85,
   maxAreaFraction = 0.72,
   maxRegions = 36,
@@ -1016,6 +1075,8 @@ export function scan3dTerrainCutoutsFromFrames(emptyFrame, currentFrame, {
   const {
     mask: rawMask,
     nearRefSeam,
+    addedEdgeArr,
+    preset,
     threshold: usedThreshold,
     activePatternUsed,
     gainR,
@@ -1031,20 +1092,13 @@ export function scan3dTerrainCutoutsFromFrames(emptyFrame, currentFrame, {
   const boardHIn = Math.max(1, toInches(physicalSize?.height || 30, physicalSize?.unit || "in"));
   const boardWMm = boardWIn * 25.4;
   const boardHMm = boardHIn * 25.4;
-  const padMmClean = Math.max(0, Math.min(15, Number(paddingMm) || 0));
-  const padRx = padMmClean > 0 ? (padMmClean / boardWMm) * w : 0;
-  const padRy = padMmClean > 0 ? (padMmClean / boardHMm) * h : 0;
-  const paddedMask = (padRx >= 0.45 || padRy >= 0.45) ? dilateDisk(rawMask, w, h, padRx, padRy) : rawMask;
-
-  const components = extractConnectedComponents(paddedMask, w, h);
-  components.sort((a, b) => b.area - a.area);
-
   const pxAreaIn2 = (boardWIn / w) * (boardHIn / h);
-  const minHolePixels = Math.max(16, Math.round(minHoleAreaIn2 / Math.max(1e-6, pxAreaIn2)));
 
-  const regions = [];
-  for (const comp of components) {
-    if (regions.length >= maxRegions) break;
+  // Filter candidate components BEFORE optional mm padding so boundary edge verification evaluates
+  // the exact physical silhouette edge (not a dilated halo)!
+  const rawComponents = extractConnectedComponents(rawMask, w, h);
+  const verifiedMask = new Uint8Array(w * h);
+  for (const comp of rawComponents) {
     const areaFrac = comp.area / (w * h);
     if (areaFrac > maxAreaFraction) continue;
     const bboxW = comp.maxX - comp.minX + 1;
@@ -1062,6 +1116,65 @@ export function scan3dTerrainCutoutsFromFrames(emptyFrame, currentFrame, {
       }
       if ((seamHits / Math.max(1, comp.area)) > 0.65) continue;
     }
+
+    // Physical Occlusion Boundary Verification (when not using structured-light white-on-white mode):
+    // Real physical 3D objects ALWAYS exhibit a crisp added step-edge around their perimeter;
+    // soft cast shadows and smooth lighting residuals on empty table have near-zero boundary edge
+    // and are strictly rejected at EVERY sensitivity (Low, Balanced, AND High)!
+    if (!activePatternUsed && addedEdgeArr) {
+      const bEdges = [];
+      let strongEdges = 0;
+      for (let k = 0; k < comp.pixels.length; k++) {
+        const p = comp.pixels[k];
+        const x = p % w;
+        const y = (p - x) / w;
+        if (x <= 3 || x >= w - 4 || y <= 3 || y >= h - 4) continue;
+        if (rawMask[p - 1] && rawMask[p + 1] && rawMask[p - w] && rawMask[p + w]) continue;
+        if (nearRefSeam[p]) continue;
+        let maxLocalEdge = 0;
+        for (let dy = -2; dy <= 2; dy++) {
+          for (let dx = -2; dx <= 2; dx++) {
+            const e = addedEdgeArr[(y + dy) * w + (x + dx)];
+            if (e > maxLocalEdge) maxLocalEdge = e;
+          }
+        }
+        bEdges.push(maxLocalEdge);
+        if (maxLocalEdge >= 9.0) strongEdges++;
+      }
+      if (bEdges.length >= 12) {
+        bEdges.sort((a, b) => a - b);
+        const p70 = bEdges[Math.floor(bEdges.length * 0.70)] ?? 0;
+        const edgeFrac = strongEdges / bEdges.length;
+        if (p70 < preset.minBoundaryEdgeP70 || edgeFrac < preset.minEdgeFrac) {
+          continue;
+        }
+      }
+    }
+
+    for (let k = 0; k < comp.pixels.length; k++) verifiedMask[comp.pixels[k]] = 1;
+  }
+
+  const padMmClean = Math.max(0, Math.min(15, Number(paddingMm) || 0));
+  const padRx = padMmClean > 0 ? (padMmClean / boardWMm) * w : 0;
+  const padRy = padMmClean > 0 ? (padMmClean / boardHMm) * h : 0;
+  const paddedMask = (padRx >= 0.45 || padRy >= 0.45) ? dilateDisk(verifiedMask, w, h, padRx, padRy) : verifiedMask;
+
+  const components = extractConnectedComponents(paddedMask, w, h);
+  components.sort((a, b) => b.area - a.area);
+
+  const minHolePixels = Math.max(16, Math.round(minHoleAreaIn2 / Math.max(1e-6, pxAreaIn2)));
+
+  const regions = [];
+  for (const comp of components) {
+    if (regions.length >= maxRegions) break;
+    const areaFrac = comp.area / (w * h);
+    if (areaFrac > maxAreaFraction) continue;
+    const bboxW = comp.maxX - comp.minX + 1;
+    const bboxH = comp.maxY - comp.minY + 1;
+    const spanWIn = (bboxW / w) * boardWIn;
+    const spanHIn = (bboxH / h) * boardHIn;
+    const areaIn2 = comp.area * pxAreaIn2;
+    if (Math.max(spanWIn, spanHIn) < minSpanIn || areaIn2 < minAreaIn2) continue;
 
     const traced = traceComplexComponentWithHoles(comp, w, h, { minHolePixels });
     if (!traced?.outer || traced.outer.length < 3) continue;

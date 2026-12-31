@@ -269,3 +269,47 @@ test("rejects strong spatial daylight shift, shifted table seams, and dual-light
   assert.equal(res.regions.length, 1, `Expected 1 unified object across seam (zero lighting/seam/shadow false positives), got ${res.regions.length}`);
   assert.equal(pointInPoly([210 / w, 78 / h], res.regions[0].outer), true, "Object straddling table seam must stay unified without splitting");
 });
+
+test("rejects deep smooth cast shadows and ambient blue-scatter patches on empty table across Low, Balanced, AND High sensitivity", () => {
+  const w = 360;
+  const h = 200;
+  const empty = makeFrame(w, h, [145, 152, 165]);
+  const cur = makeFrame(w, h, [145, 152, 165]);
+
+  // 1. Deep smooth cool skylight cast shadow (like tall tower shadow with blue scatter kB > 1.0, blurry 14px penumbra)
+  for (let y = 30; y < 145; y++) {
+    for (let x = 220; x < 345; x++) {
+      const dist = Math.hypot((x - 285) / 55, (y - 90) / 42);
+      const p = Math.max(0, Math.min(1, 1 - dist));
+      if (p <= 0) continue;
+      const s = p * p * (3 - 2 * p); // smoothstep -> blurry real-world shadow edge
+      const off = (y * w + x) * 4;
+      cur.rgba[off] = Math.round(empty.rgba[off] * (1 - 0.42 * s));
+      cur.rgba[off + 1] = Math.round(empty.rgba[off + 1] * (1 - 0.34 * s));
+      cur.rgba[off + 2] = Math.round(Math.min(255, empty.rgba[off + 2] * (1 + 0.14 * s)));
+    }
+  }
+
+  // 2. Smooth dark penumbra blob on left (lRatio ~ 0.42, blurry)
+  for (let y = 70; y < 170; y++) {
+    for (let x = 30; x < 140; x++) {
+      const dist = Math.hypot((x - 85) / 48, (y - 120) / 42);
+      const p = Math.max(0, Math.min(1, 1 - dist));
+      if (p <= 0) continue;
+      const s = p * p * (3 - 2 * p);
+      const off = (y * w + x) * 4;
+      cur.rgba[off] = Math.round(empty.rgba[off] * (1 - 0.58 * s));
+      cur.rgba[off + 1] = Math.round(empty.rgba[off + 1] * (1 - 0.54 * s));
+      cur.rgba[off + 2] = Math.round(empty.rgba[off + 2] * (1 - 0.44 * s));
+    }
+  }
+
+  for (const sens of ["low", "balanced", "high"]) {
+    const res = scan3dTerrainCutoutsFromFrames(empty, cur, {
+      physicalSize: { width: 59.2, height: 31.9, unit: "in" },
+      paddingMm: 0,
+      sensitivity: sens,
+    });
+    assert.equal(res.regions.length, 0, `Empty table with deep cast shadows must detect 0 cutouts on '${sens}' sensitivity, got ${res.regions.length}`);
+  }
+});
