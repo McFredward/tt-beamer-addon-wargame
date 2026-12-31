@@ -2653,6 +2653,14 @@ body.platform-fullmap-stage-active #dashboard-live-camera-canvas {
   pointer-events: none !important;
 }
 
+.platform-tool-btn-fullrow {
+  grid-column: 1 / -1;
+  flex-direction: row !important;
+  justify-content: center;
+  gap: 8px;
+  min-height: 36px;
+}
+
 /* =========================================================================
    One-Shot 3D Terrain Cutout Scan Card
    ========================================================================= */

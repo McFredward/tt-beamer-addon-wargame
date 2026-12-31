@@ -132,6 +132,7 @@ const TOOL_ICON_PATHS = Object.freeze({
   eraser: '<path d="m7 21-4.3-4.3a2.4 2.4 0 0 1 0-3.4l9.6-9.6a2.4 2.4 0 0 1 3.4 0l5.6 5.6a2.4 2.4 0 0 1 0 3.4L13 21"/><path d="M22 21H7"/><path d="m5 11 9 9"/>',
   erase: '<path d="m7 21-4.3-4.3a2.4 2.4 0 0 1 0-3.4l9.6-9.6a2.4 2.4 0 0 1 3.4 0l5.6 5.6a2.4 2.4 0 0 1 0 3.4L13 21"/><path d="M22 21H7"/><path d="m5 11 9 9"/>',
   fx: '<path d="m12 3 1.7 4.3L18 9l-4.3 1.7L12 15l-1.7-4.3L6 9l4.3-1.7L12 3z"/><path d="M5 19c1.5-2 3.2-2.5 5-2.5 1.8 0 3 .8 4.2 1.7"/><path d="M19 14l.8 2 2 .8-2 .8-.8 2-.8-2-2-.8 2-.8.8-2z"/>',
+  "zoom-view": '<circle cx="11" cy="11" r="6.5"/><path d="m20.5 20.5-4.3-4.3"/><path d="M11 8v6M8 11h6"/>',
 });
 
 function createToolIconSvg(iconId, className = "platform-tool-icon") {
@@ -143,6 +144,12 @@ function createToolIconSvg(iconId, className = "platform-tool-icon") {
   wrap.innerHTML = `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">${pathMarkup}</svg>`;
   return wrap;
 }
+
+const FULLMAP_ZOOM_TOOL_CARD = Object.freeze({
+  id: "zoom-view",
+  label: "Move zoom",
+  hint: "Drag, resize & zoom table view on stage",
+});
 
 const PRIMARY_TOOL_CARDS = Object.freeze([
   { id: "ruler", label: "Measure", hint: "2 taps / drag" },
@@ -1415,10 +1422,19 @@ function resetBattlemapViewport() {
 
 function setStageFullMapMode(enabled) {
   const next = Boolean(enabled && snapshot?.battlemap?.src && !isOutputOrSsrPage());
+  const changed = next !== stageFullMapMode;
   stageFullMapMode = next;
-  if (!stageFullMapMode) {
+  if (stageFullMapMode) {
+    // Automatically activate the dedicated Move zoom tool so any previously active tool (e.g. Cutout/FX)
+    // does not block dragging & resizing the zoom window on the stage!
+    clearPendingMeasure();
+    activeTool = "zoom-view";
+  } else {
     stageFullMapDrag = null;
     stageFullMapHoverMode = null;
+    if (activeTool === "zoom-view") {
+      activeTool = "none";
+    }
   }
   window.TT_BEAMER_PLATFORM_OVERLAY?.setStageFullMapMode?.(stageFullMapMode);
   window.TT_BEAMER_PLATFORM_OVERLAY?.setStageFullMapInteraction?.({ hoverMode: stageFullMapHoverMode, dragging: false });
@@ -1431,7 +1447,11 @@ function setStageFullMapMode(enabled) {
   }
   syncTouchStageLock();
   syncOverlayViewportPreview();
-  patchViewportControlsInPlace();
+  if (changed) {
+    renderDashboardPanel();
+  } else {
+    patchViewportControlsInPlace();
+  }
 }
 
 function setViewportOverlayAnchor(anchor) {
@@ -1963,7 +1983,8 @@ function renderModularFullscreenChrome({ fsTop, fsDock, setFullscreen }) {
   if (!(hasDashboardTools() && shouldDockModularTools())) return false;
 
   const undoMgr = window.TT_BEAMER_DASHBOARD_UNDO;
-  const activeCard = PRIMARY_TOOL_CARDS.find(c => c.id === activeTool);
+  const visibleToolCards = stageFullMapMode ? [FULLMAP_ZOOM_TOOL_CARD, ...PRIMARY_TOOL_CARDS] : PRIMARY_TOOL_CARDS;
+  const activeCard = visibleToolCards.find(c => c.id === activeTool);
   const modePill = document.createElement("span");
   modePill.className = activeTool === "none" ? "platform-fs-mode-badge" : "platform-fs-mode-badge is-active";
   modePill.textContent = activeCard ? activeCard.label : "Pan & Move";
@@ -3291,7 +3312,8 @@ function renderDashboardPanel({ force = false } = {}) {
     toolHeading.className = "platform-section-title";
     toolHeading.textContent = "Tabletop Tools";
 
-    const activeCardInfo = PRIMARY_TOOL_CARDS.find(c => c.id === activeTool);
+    const visibleToolCards = stageFullMapMode ? [FULLMAP_ZOOM_TOOL_CARD, ...PRIMARY_TOOL_CARDS] : PRIMARY_TOOL_CARDS;
+    const activeCardInfo = visibleToolCards.find(c => c.id === activeTool);
     if (activeCardInfo) {
       const exitToolBtn = document.createElement("button");
       exitToolBtn.id = "platform-active-tool-pill";
@@ -3321,6 +3343,7 @@ function renderDashboardPanel({ force = false } = {}) {
 
     const toolStatusTips = {
       none: "Drag any placed overlay to move it, tap a Note to edit its text, or pick a tool.",
+      "zoom-view": "Drag the table shape to move the view, drag corners to resize, click outside to jump, or scroll to zoom.",
       ruler: "Tap 2 points (or drag) to measure live distance on the table.",
       fog: `Drag ${selectedFogShape === "circle" ? "a circle" : "a box"} on the table to ${selectedFogMode === "hide" ? "hide" : "reveal"} Fog of War.`,
       fx: `Paint animated ${getSelectedBrushAnimation()?.name || "FX"} directly onto the map (drag or tap).`,
@@ -3342,11 +3365,15 @@ function renderDashboardPanel({ force = false } = {}) {
       ping: "Tap anywhere on the table to flash a 3-second pulsing spotlight.",
     };
 
-    for (const card of PRIMARY_TOOL_CARDS) {
+    for (const card of visibleToolCards) {
       const isActive = activeTool === card.id;
       const btn = document.createElement("button");
       btn.type = "button";
-      btn.className = isActive ? "platform-tool-btn is-active" : "platform-tool-btn";
+      btn.className = [
+        "platform-tool-btn",
+        isActive ? "is-active" : "",
+        card.id === "zoom-view" ? "platform-tool-btn-fullrow" : "",
+      ].filter(Boolean).join(" ");
       btn.dataset.toolId = card.id;
       btn.title = `${card.label} — ${card.hint}`;
       btn.setAttribute("aria-pressed", isActive ? "true" : "false");
@@ -3381,7 +3408,25 @@ function renderDashboardPanel({ force = false } = {}) {
       optBox.id = "platform-tool-options";
       optBox.className = "platform-tool-options";
 
-      if (activeTool === "ruler") {
+      if (activeTool === "zoom-view") {
+        const zInfo = document.createElement("span");
+        zInfo.className = "platform-field-hint";
+        zInfo.textContent = "Drag inside the table shape to pan, drag corners to resize, click anywhere to jump, or scroll to zoom.";
+        const zQuickRow = document.createElement("div");
+        zQuickRow.className = "platform-compact-chips";
+        const zReset = document.createElement("button");
+        zReset.type = "button";
+        zReset.className = "rd-btn rd-btn-ghost";
+        zReset.textContent = "Reset 1.0×";
+        zReset.addEventListener("click", () => resetBattlemapViewport());
+        const zExitFull = document.createElement("button");
+        zExitFull.type = "button";
+        zExitFull.className = "rd-btn rd-btn-ghost";
+        zExitFull.textContent = "Exit full map view";
+        zExitFull.addEventListener("click", () => setStageFullMapMode(false));
+        zQuickRow.append(zReset, zExitFull);
+        optBox.append(zInfo, zQuickRow);
+      } else if (activeTool === "ruler") {
         const unitRow = document.createElement("div");
         unitRow.id = "platform-measure-unit-chips";
         unitRow.className = "platform-compact-chips";
@@ -6146,7 +6191,7 @@ function wireStageInteractions() {
   }, { passive: false, capture: true });
 
   stage.addEventListener("dblclick", (event) => {
-    if (!stageFullMapMode || activeTool !== "none" || !snapshot?.battlemap?.src) return;
+    if (!stageFullMapMode || (activeTool !== "none" && activeTool !== "zoom-view") || !snapshot?.battlemap?.src) return;
     if (event.target.closest?.(".platform-stage-chrome, .platform-fs-dock, .platform-fs-top-bar")) return;
     const hit = hitTestFullMapStageAtClient(event.clientX, event.clientY, false);
     if (!hit) return;
@@ -6186,13 +6231,14 @@ function wireStageInteractions() {
       try { stage.setPointerCapture(event.pointerId); } catch {}
     };
 
-    // 1. Direct pointer manipulation when no drawing tool is active:
-    //    - In Full-Map Stage view: corner handles resize zoom, stamps/rulers can still be selected/moved,
-    //      dragging inside the table shape pans, and clicking outside jumps the table shape cleanly!
-    if (activeTool === "none") {
+    // 1. Direct pointer manipulation when Move zoom tool is active OR no drawing tool is active:
+    //    - In Move zoom mode (`zoom-view`): directly pan/resize/jump the zoom window everywhere on stage.
+    //    - In idle mode (`none`): select/move placed overlays first, or pan/resize the zoom window if Full map is on.
+    if (activeTool === "none" || activeTool === "zoom-view") {
       const fullHit = stageFullMapMode ? hitTestFullMapStageAtClient(event.clientX, event.clientY, isTouch) : null;
+      const forceZoomControl = activeTool === "zoom-view";
       const isCornerHandle = fullHit && fullHit.mode !== "pan" && fullHit.mode !== "jump";
-      if (!isCornerHandle) {
+      if (!forceZoomControl && !isCornerHandle) {
         const hit = findObjectAtStagePoint(pt, isTouch ? 1.45 : 1.0);
         if (hit) {
           event.stopPropagation();
@@ -6509,8 +6555,8 @@ function wireStageInteractions() {
       return;
     }
 
-    // 0b. Hover handle highlight & cursor on Full-Map Stage when no drawing tool is active
-    if (stageFullMapMode && activeTool === "none" && !draggingStampId && !isTouch) {
+    // 0b. Hover handle highlight & cursor on Full-Map Stage when Move zoom or idle mode is active
+    if (stageFullMapMode && (activeTool === "none" || activeTool === "zoom-view") && !draggingStampId && !isTouch) {
       const hoverHit = hitTestFullMapStageAtClient(event.clientX, event.clientY, false);
       const nextHover = hoverHit?.mode || null;
       if (nextHover !== stageFullMapHoverMode) {
