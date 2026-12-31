@@ -4293,7 +4293,7 @@ function renderDashboardPanel({ force = false } = {}) {
         optBox.append(chips, txtIn);
       }
 
-      if (activeTool !== "fog" && activeTool !== "fx" && activeTool !== "erase" && activeTool !== "cutout" && !(activeTool === "draw" && selectedDrawMode === "eraser")) {
+      if (activeTool !== "zoom-view" && activeTool !== "fog" && activeTool !== "fx" && activeTool !== "erase" && activeTool !== "cutout" && !(activeTool === "draw" && selectedDrawMode === "eraser")) {
         optBox.append(makeColorRow(selectedColor, (hex) => {
           selectedColor = hex;
           renderDashboardPanel();

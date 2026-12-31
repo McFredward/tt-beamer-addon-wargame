@@ -2653,6 +2653,7 @@ body.platform-fullmap-stage-active #dashboard-live-camera-canvas {
   pointer-events: none !important;
 }
 
+.dir-obsidian button.platform-tool-btn.platform-tool-btn-fullrow,
 .platform-tool-btn-fullrow {
   grid-column: 1 / -1;
   flex-direction: row !important;
