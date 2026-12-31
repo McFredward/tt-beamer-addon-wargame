@@ -2701,8 +2701,10 @@ body.platform-fullmap-stage-active #dashboard-live-camera-canvas {
 }
 
 .platform-cutout-clear-mini {
-  padding: 3px 8px !important;
-  min-height: 24px !important;
+  padding: 4px 10px !important;
+  height: auto !important;
+  min-height: 26px !important;
+  line-height: 1.2 !important;
   font-size: 11px !important;
 }
 

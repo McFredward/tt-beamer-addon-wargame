@@ -76,7 +76,7 @@ let activeAiLocalModels = null;
 export default defineAddon({
   id: "wargame",
   name: "Wargame / RPG",
-  version: "1.1.0-dev.5",
+  version: "1.1.0-dev.6",
   repository: "McFredward/tt-beamer-addon-wargame",
   description: "Modular tabletop mode for wargames and RPG battlemaps with table calibration, Fog of War, WebGL2 FX brushes, terrain cutouts, rulers, and Battlemap Library.",
   longDescription: "Transforms any dining or gaming table into a dynamic Tabletop RPG battlemap and miniature wargaming surface. Includes full-table calibration (rectangular, round, or oval tables), interactive Fog of War, WebGL2 FX brushes, 3D terrain cutouts, range & Line-of-Sight rulers, and optional local GPU AI battlemap tools.",

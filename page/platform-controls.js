@@ -2076,6 +2076,7 @@ function renderModularFullscreenChrome({ fsTop, fsDock, setFullscreen }) {
           b.addEventListener("click", () => {
             selectedFxMode = "paint";
             selectedFxAnimId = item.id;
+            window.TT_BEAMER_PLATFORM_OVERLAY?.prewarmFxShader?.(item.effect || "fire");
             renderDashboardPanel();
           });
           subStrip.append(b);
@@ -3643,10 +3644,25 @@ function renderDashboardPanel({ force = false } = {}) {
           dot.className = "platform-chip-dot";
           dot.style.background = `radial-gradient(circle at 35% 35%, ${item.secondaryColor || "#fde047"}, ${item.color || "#ff6b1a"})`;
           b.append(dot, document.createTextNode(item.name));
+          let hoverWarmTimer = null;
           b.addEventListener("pointerenter", () => {
-            window.TT_BEAMER_PLATFORM_OVERLAY?.prewarmFxShader?.(item.effect || "fire");
+            if (hoverWarmTimer) clearTimeout(hoverWarmTimer);
+            hoverWarmTimer = setTimeout(() => {
+              hoverWarmTimer = null;
+              window.TT_BEAMER_PLATFORM_OVERLAY?.prewarmFxShader?.(item.effect || "fire");
+            }, 140);
+          });
+          b.addEventListener("pointerleave", () => {
+            if (hoverWarmTimer) {
+              clearTimeout(hoverWarmTimer);
+              hoverWarmTimer = null;
+            }
           });
           b.addEventListener("click", () => {
+            if (hoverWarmTimer) {
+              clearTimeout(hoverWarmTimer);
+              hoverWarmTimer = null;
+            }
             selectedFxMode = "paint";
             selectedFxAnimId = item.id;
             window.TT_BEAMER_PLATFORM_OVERLAY?.prewarmFxShader?.(item.effect || "fire");

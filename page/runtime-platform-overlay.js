@@ -4129,14 +4129,35 @@ function renderProjectedBattlemapDataUrlAsync(width = 640, height = 360) {
   });
 }
 
-const FX_WARMUP_EFFECTS = Object.freeze(["fire", "blood", "ice", "water", "poison", "lightning", "lava", "smoke", "arcane", "snow"]);
-let fxWarmupStarted = false;
 let fxWarmupTimer = null;
-let fxWarmupPending = [];
+let fxWarmupTarget = null;
+let fxWarmupCompiled = new Set();
 let fxWarmupAttempts = new Map();
 let fxWarmupDone = new Set();
 let fxWarmOutCanvas = null;
 let fxWarmMaskCanvas = null;
+let lastUserInputAt = 0;
+let userInputHooked = false;
+
+function ensureUserInputTracker() {
+  if (userInputHooked || typeof window === "undefined") return;
+  userInputHooked = true;
+  const markInput = () => { lastUserInputAt = performance.now(); };
+  for (const evt of ["pointerdown", "keydown", "wheel", "touchstart"]) {
+    window.addEventListener(evt, markInput, { passive: true, capture: true });
+  }
+}
+
+function isUserBusyForWarmup(minQuietMs = 220) {
+  if (performance.now() - lastUserInputAt < minQuietMs) return true;
+  if (typeof window !== "undefined" && window.TT_BEAMER_PLATFORM_CONTROLS?.isTouchDrawingActive?.()) return true;
+  try {
+    if (typeof navigator !== "undefined" && navigator.scheduling?.isInputPending?.({ includeContinuous: true })) {
+      return true;
+    }
+  } catch { /* ignore */ }
+  return false;
+}
 
 function ensureFxWarmupCanvases() {
   if (typeof document === "undefined") return null;
@@ -4162,25 +4183,46 @@ function ensureFxWarmupCanvases() {
   return fxWarmOutCanvas.getContext("2d");
 }
 
-function scheduleNextFxWarmupTick(delayMs = 140) {
-  if (fxWarmupTimer !== null || !fxWarmupPending.length || typeof document === "undefined") return;
+function cancelFxWarmupTimer() {
+  if (fxWarmupTimer !== null) {
+    clearTimeout(fxWarmupTimer);
+    fxWarmupTimer = null;
+  }
+}
+
+function scheduleSingleFxWarmupStep(delayMs = 220) {
+  if (fxWarmupTimer !== null || !fxWarmupTarget || typeof document === "undefined") return;
   fxWarmupTimer = setTimeout(() => {
     fxWarmupTimer = null;
-    const runSlice = () => {
-      if (!fxWarmupPending.length) return;
-      const eff = fxWarmupPending[0];
-      if (fxWarmupDone.has(eff)) {
-        fxWarmupPending.shift();
-        scheduleNextFxWarmupTick(40);
+    const eff = fxWarmupTarget;
+    if (!eff || fxWarmupDone.has(eff)) {
+      fxWarmupTarget = null;
+      return;
+    }
+    const runSlice = (deadline) => {
+      if (fxWarmupTarget !== eff || fxWarmupDone.has(eff)) return;
+      const needsCompile = !fxWarmupCompiled.has(eff);
+      // Never compete with active user clicks, drags, wheel zoom, or tight frames!
+      if (isUserBusyForWarmup(needsCompile ? 110 : 240) || (deadline && !deadline.didTimeout && deadline.timeRemaining() < 8)) {
+        scheduleSingleFxWarmupStep(240);
         return;
       }
+      // Phase 1: Kick off async compile for ONLY this single shader (never bulk-compile all 17!)
+      if (needsCompile) {
+        fxWarmupCompiled.add(eff);
+        try { prewarmRealisticShader(`brush:${eff}`); } catch {}
+        scheduleSingleFxWarmupStep(220);
+        return;
+      }
+      // Phase 2: Once KHR_parallel_shader_compile finishes on a background GPU thread,
+      // run one tiny 16x16 draw during genuine idle time so the single PSO is ready before painting.
       const ctx = ensureFxWarmupCanvases();
-      if (!ctx) return;
+      if (!ctx) {
+        fxWarmupTarget = null;
+        return;
+      }
       let ok = false;
       try {
-        // Non-blocking poll via KHR_parallel_shader_compile: returns false immediately if still
-        // compiling in background GPU threads; once linked, runs a tiny 16x16 draw + drawImage
-        // during idle time so ANGLE/D3D11 PSOs are 100% hot before the user ever clicks FX Brush!
         ok = renderRealisticBrushShader(ctx, {
           effect: eff,
           width: 16,
@@ -4201,60 +4243,49 @@ function scheduleNextFxWarmupTick(delayMs = 140) {
       }
       if (ok) {
         fxWarmupDone.add(eff);
-        fxWarmupPending.shift();
-        scheduleNextFxWarmupTick(90);
+        fxWarmupTarget = null;
       } else {
         const tries = (fxWarmupAttempts.get(eff) || 0) + 1;
         fxWarmupAttempts.set(eff, tries);
-        fxWarmupPending.shift();
-        if (tries < 14) {
-          fxWarmupPending.push(eff);
+        if (tries < 10) {
+          scheduleSingleFxWarmupStep(260);
+        } else {
+          fxWarmupTarget = null;
         }
-        scheduleNextFxWarmupTick(160);
       }
     };
     if (typeof requestIdleCallback === "function") {
-      requestIdleCallback(runSlice, { timeout: 600 });
+      requestIdleCallback(runSlice, { timeout: 3000 });
     } else {
-      runSlice();
+      runSlice(null);
     }
   }, delayMs);
 }
 
-function scheduleIdleFxWarmup(priorityEffect = null) {
-  if (typeof document === "undefined") return;
-  if (!fxWarmupStarted) {
-    fxWarmupStarted = true;
-    fxWarmupPending = [...FX_WARMUP_EFFECTS];
-    const startKick = () => {
-      try { prewarmRealisticShader(); } catch {}
-      scheduleNextFxWarmupTick(180);
-    };
-    if (typeof requestIdleCallback === "function") {
-      requestIdleCallback(startKick, { timeout: 900 });
-    } else {
-      setTimeout(startKick, 220);
-    }
-  }
-  if (priorityEffect && typeof priorityEffect === "string" && !fxWarmupDone.has(priorityEffect)) {
-    const idx = fxWarmupPending.indexOf(priorityEffect);
-    if (idx > 0) fxWarmupPending.splice(idx, 1);
-    if (idx !== 0) fxWarmupPending.unshift(priorityEffect);
-    // Always defer off the synchronous click tick so button clicks respond in <0.2ms
-    setTimeout(() => {
-      try { prewarmRealisticShader(`brush:${priorityEffect}`); } catch {}
-      scheduleNextFxWarmupTick(50);
-    }, 0);
+// On-demand, strictly single-shader, input-yielding warmup.
+// NEVER runs on Dashboard page load (eliminating multi-second ANGLE/D3D11 reload freezes),
+// and ONLY warms the single FX Brush shader the user actually selects or dwells on.
+function scheduleOnDemandFxWarmup(effect = null) {
+  if (typeof document === "undefined" || typeof effect !== "string" || !effect.trim()) return;
+  const eff = effect.trim();
+  if (fxWarmupDone.has(eff)) return;
+  ensureUserInputTracker();
+  fxWarmupTarget = eff;
+  fxWarmupAttempts.set(eff, 0);
+  cancelFxWarmupTimer();
+  // Always let the current click/hover paint finish in <1ms before touching WebGL2.
+  const defer = () => scheduleSingleFxWarmupStep(60);
+  if (typeof requestAnimationFrame === "function") {
+    requestAnimationFrame(defer);
+  } else {
+    defer();
   }
 }
 
 const api = {
   setSnapshot(next) {
     snapshot = next ?? null;
-    if (snapshot?.config?.enabled || snapshot?.config?.features?.measuringTools || snapshot?.boardId === "wargame") {
-      // Pre-warm WebGL2 FX Brush shaders + D3D11/ANGLE PSOs quietly in idle slices so first clicks NEVER hitch!
-      scheduleIdleFxWarmup();
-    }
+    ensureUserInputTracker();
     if (typeof window !== "undefined") {
       try {
         window.dispatchEvent(new CustomEvent("ttb:platform-snapshot", { detail: snapshot }));
@@ -4262,7 +4293,7 @@ const api = {
     }
   },
   prewarmFxShader(effect = null) {
-    scheduleIdleFxWarmup(effect || null);
+    scheduleOnDemandFxWarmup(effect);
   },
   renderProjectedBattlemapDataUrlAsync,
   getSnapshot() {
