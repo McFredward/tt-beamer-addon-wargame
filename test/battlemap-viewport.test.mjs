@@ -1,0 +1,123 @@
+// Unit tests for Zoomable Battlemaps viewport geometry, clamping, minimap resizing,
+// live vs staged diffing, and per-map library settings persistence.
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+
+import {
+  computeBattlemapViewportTransform,
+  normalizeBattlemapViewport,
+  panViewportByMinimapDelta,
+  panViewportByStageDelta,
+  resizeViewportFromMinimapCorner,
+  resolveBattlemapViewportForMap,
+  viewportsDiffer,
+  zoomViewportAroundMinimapPoint,
+  zoomViewportAroundStagePoint,
+} from "../page/domain/battlemap-viewport.js";
+import { normalizeBattlemapSettings } from "../page/domain/battlemap-library.js";
+
+test("viewport transform matches legacy 1x framing and clamps pan cleanly across fit modes & rotations", () => {
+  const baseGeom = { srcW: 4000, srcH: 3000, canvasW: 1600, canvasH: 900 };
+
+  // 1x stretch -> full [0..1] box, zero offset
+  const t1 = computeBattlemapViewportTransform({ ...baseGeom, fit: "stretch", rotationDeg: 0, zoom: 1, panX: 0.5, panY: 0.5 });
+  assert.equal(t1.box.x, 0);
+  assert.equal(t1.box.y, 0);
+  assert.equal(t1.box.w, 1);
+  assert.equal(t1.box.h, 1);
+  assert.equal(t1.offsetX, 0);
+  assert.equal(t1.offsetY, 0);
+  assert.deepEqual(t1.sourceCrop, { sx: 0, sy: 0, sw: 4000, sh: 3000, dx: 0, dy: 0, dw: 1600, dh: 900 });
+
+  // 4x stretch panned past top-left corner -> clamps cleanly at [0, 0] with 0.25x0.25 window
+  const t4 = computeBattlemapViewportTransform({ ...baseGeom, fit: "stretch", rotationDeg: 0, zoom: 4, panX: 0.0, panY: 0.0 });
+  assert.equal(t4.box.x, 0);
+  assert.equal(t4.box.y, 0);
+  assert.equal(t4.box.w, 0.25);
+  assert.equal(t4.box.h, 0.25);
+  assert.equal(t4.panX, 0.125);
+  assert.equal(t4.panY, 0.125);
+  assert.equal(t4.sourceCrop.sx, 0);
+  assert.equal(t4.sourceCrop.sw, 1000);
+  assert.equal(t4.sourceCrop.sh, 750);
+
+  // Cover mode at 1x already crops vertically on 4:3 map projected to 16:9 table -> allows vertical panning!
+  const tCov = computeBattlemapViewportTransform({ ...baseGeom, fit: "cover", rotationDeg: 0, zoom: 1, panX: 0.2, panY: 0.99 });
+  assert.equal(tCov.canPanX, false);
+  assert.equal(tCov.canPanY, true);
+  assert.equal(tCov.panX, 0.5);
+  assert.ok(tCov.box.y + tCov.box.h <= 1.00001 && tCov.box.y > 0.1);
+
+  // 90-degree rotation swaps source aspect ratio & disables sourceCrop shortcut
+  const tRot = computeBattlemapViewportTransform({ ...baseGeom, fit: "cover", rotationDeg: 90, zoom: 2, panX: 0.8, panY: 0.2 });
+  assert.equal(tRot.swapped, true);
+  assert.equal(tRot.rotSrcW, 3000);
+  assert.equal(tRot.rotSrcH, 4000);
+  assert.equal(tRot.sourceCrop, null);
+  assert.ok(tRot.box.x >= 0 && tRot.box.x + tRot.box.w <= 1.00001);
+  assert.ok(tRot.box.y >= 0 && tRot.box.y + tRot.box.h <= 1.00001);
+});
+
+test("stage pan, cursor-anchored zoom, and minimap corner resize behave accurately", () => {
+  const geom = { srcW: 6000, srcH: 4000, canvasW: 1600, canvasH: 1000, fit: "stretch", rotationDeg: 0 };
+  const start = normalizeBattlemapViewport({ src: "/config/battlemaps/castle.png", zoom: 2, panX: 0.5, panY: 0.5 });
+
+  // Dragging stage right (+0.2 stage width) pans viewport left by 0.2 * visW (0.2 * 0.5 = 0.1)
+  const pannedStage = panViewportByStageDelta(start, 0.2, -0.1, geom);
+  assert.ok(Math.abs(pannedStage.panX - 0.4) < 0.001, `expected panX~0.4, got ${pannedStage.panX}`);
+  assert.ok(Math.abs(pannedStage.panY - 0.55) < 0.001, `expected panY~0.55, got ${pannedStage.panY}`);
+
+  // Dragging minimap box right (+0.15) pans viewport right to 0.65
+  const pannedMini = panViewportByMinimapDelta(start, 0.15, 0.1, geom);
+  assert.ok(Math.abs(pannedMini.panX - 0.65) < 0.001);
+  assert.ok(Math.abs(pannedMini.panY - 0.6) < 0.001);
+
+  // Zoom around stage cursor (0.75, 0.25): map point under cursor must stay fixed!
+  const beforeTr = computeBattlemapViewportTransform({ ...geom, ...start });
+  const stageU = 0.75, stageV = 0.25;
+  const mapUBefore = beforeTr.panX + (stageU - 0.5) * beforeTr.visW;
+  const mapVBefore = beforeTr.panY + (stageV - 0.5) * beforeTr.visH;
+
+  const zoomed = zoomViewportAroundStagePoint(start, 4, stageU, stageV, geom);
+  const afterTr = computeBattlemapViewportTransform({ ...geom, ...zoomed });
+  const mapUAfter = afterTr.panX + (stageU - 0.5) * afterTr.visW;
+  const mapVAfter = afterTr.panY + (stageV - 0.5) * afterTr.visH;
+  assert.ok(Math.abs(mapUAfter - mapUBefore) < 0.001, `cursor mapU drifted: ${mapUBefore} -> ${mapUAfter}`);
+  assert.ok(Math.abs(mapVAfter - mapVBefore) < 0.001, `cursor mapV drifted: ${mapVBefore} -> ${mapVAfter}`);
+
+  // Zoom around minimap point pulls pan smoothly toward cursor
+  const zMini = zoomViewportAroundMinimapPoint(start, 4, 0.2, 0.8, geom);
+  assert.equal(zMini.zoom, 4);
+  assert.ok(zMini.panX < start.panX && zMini.panY > start.panY);
+
+  // Resizing SE corner inward zooms in while keeping NW corner anchored!
+  const resized = resizeViewportFromMinimapCorner(start, "se", 0.5, 0.5, geom);
+  const resTr = computeBattlemapViewportTransform({ ...geom, ...resized });
+  assert.ok(resized.zoom > 3.5, `expected zoom ~4, got ${resized.zoom}`);
+  assert.ok(Math.abs(resTr.box.x - beforeTr.box.x) < 0.005, "NW anchor X must stay pinned during SE resize");
+  assert.ok(Math.abs(resTr.box.y - beforeTr.box.y) < 0.005, "NW anchor Y must stay pinned during SE resize");
+});
+
+test("resolveBattlemapViewportForMap resets on map switch while keeping liveOutput preference, and library settings preserve viewport", () => {
+  const prev = { src: "/config/battlemaps/a.png", zoom: 3.5, panX: 0.2, panY: 0.8, liveOutput: false };
+  const same = resolveBattlemapViewportForMap(prev, { src: "/config/battlemaps/a.png" });
+  assert.equal(same.zoom, 3.5);
+  assert.equal(same.liveOutput, false);
+
+  const switched = resolveBattlemapViewportForMap(prev, { src: "/config/battlemaps/b.png" });
+  assert.equal(switched.src, "/config/battlemaps/b.png");
+  assert.equal(switched.zoom, 1);
+  assert.equal(switched.panX, 0.5);
+  assert.equal(switched.panY, 0.5);
+  assert.equal(switched.liveOutput, false, "DM's liveOutput preference should carry across map switches");
+
+  assert.equal(viewportsDiffer(same, { ...same, panX: 0.25 }), true);
+  assert.equal(viewportsDiffer(same, { ...same }), false);
+
+  const saved = normalizeBattlemapSettings({ fit: "cover", rotationDeg: 90, brightness: 0.85, zoom: 2.75, panX: 0.31, panY: 0.64, liveOutput: false });
+  assert.equal(saved.zoom, 2.75);
+  assert.equal(saved.panX, 0.31);
+  assert.equal(saved.panY, 0.64);
+  assert.equal(saved.liveOutput, false);
+});

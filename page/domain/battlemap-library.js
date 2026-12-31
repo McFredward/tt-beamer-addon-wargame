@@ -116,6 +116,18 @@ export function normalizeBattlemapSettings(raw) {
   if (raw.brightness !== undefined && raw.brightness !== null && Number.isFinite(Number(raw.brightness))) {
     out.brightness = Number(Math.max(0.15, Math.min(1.35, Number(raw.brightness))).toFixed(2));
   }
+  if (raw.zoom !== undefined && raw.zoom !== null && Number.isFinite(Number(raw.zoom))) {
+    out.zoom = Number(Math.max(1, Math.min(10, Number(raw.zoom))).toFixed(3));
+  }
+  if (raw.panX !== undefined && raw.panX !== null && Number.isFinite(Number(raw.panX))) {
+    out.panX = Number(Math.max(0, Math.min(1, Number(raw.panX))).toFixed(5));
+  }
+  if (raw.panY !== undefined && raw.panY !== null && Number.isFinite(Number(raw.panY))) {
+    out.panY = Number(Math.max(0, Math.min(1, Number(raw.panY))).toFixed(5));
+  }
+  if (typeof raw.liveOutput === "boolean") {
+    out.liveOutput = raw.liveOutput;
+  }
   if (raw.gridKind === "square" || raw.gridKind === "hex" || raw.gridKind === "ruler") {
     out.gridKind = raw.gridKind;
   }

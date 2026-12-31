@@ -214,12 +214,15 @@ export default defineAddon({
     await mkdir(battlemapsDir, { recursive: true }).catch(() => {});
 
     if (hostApi.platformService && hostApi.parseJsonBody && hostApi.sendJson) {
+      const dataDir = typeof hostApi.getDataDir === "function" ? hostApi.getDataDir() : null;
+      if (dataDir) await mkdir(dataDir, { recursive: true }).catch(() => {});
       const handleWargameRoute = createWargameRouteHandler({
         platformService: hostApi.platformService,
         getActiveBoardId: hostApi.getActiveBoardId ?? (() => "wargame"),
         getBoard: (boardId) => hostApi.boards?.read?.(boardId) ?? null,
         persistBoardFull: hostApi.persistBoardFull ?? null,
         battlemapsDir,
+        dataDir,
         aiLocalModels,
         readRawBody: hostApi.readRawBody ?? null,
         parseJsonBody: hostApi.parseJsonBody,
@@ -227,6 +230,7 @@ export default defineAddon({
       });
       hostApi.registerApiRoute?.("/api/platform/battlemaps", handleWargameRoute);
       hostApi.registerApiRoute?.("/api/platform/battlemap", handleWargameRoute);
+      hostApi.registerApiRoute?.("/api/platform/wargame", handleWargameRoute);
       hostApi.registerApiRoute?.("/api/platform/kits", handleWargameRoute);
       hostApi.registerApiRoute?.("/api/platform/ai/models", handleWargameRoute);
     }

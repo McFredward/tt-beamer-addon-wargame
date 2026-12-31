@@ -5,10 +5,16 @@
 //   - Active Tabletop Battlemap selector (/api/platform/battlemap)
 //   - Reusable Tabletop Kits export/import (/api/platform/kits/{export,import})
 
+import { existsSync } from "node:fs";
+import { mkdir, readFile, stat, unlink, writeFile } from "node:fs/promises";
+import path from "node:path";
 import {
   BATTLEMAP_SORT_OPTIONS,
   EXTERNAL_PORTAL_LINKS,
 } from "../page/domain/battlemap-library.js";
+import {
+  normalizeBattlemapViewport,
+} from "../page/domain/battlemap-viewport.js";
 import {
   assertSafeRemoteUrl,
   createBattlemapLibraryService,
@@ -26,6 +32,7 @@ export function createWargameRouteHandler({
   getBoard,
   persistBoardFull = null,
   battlemapsDir = null,
+  dataDir = null,
   battlemapLibrary = null,
   battlemapSources = null,
   aiLocalModels = null,
@@ -35,6 +42,13 @@ export function createWargameRouteHandler({
 }) {
   const bmLibrary = battlemapLibrary || (battlemapsDir ? createBattlemapLibraryService({ battlemapsDir }) : null);
   const bmSources = battlemapSources || (bmLibrary ? createBattlemapSourcesService({ libraryService: bmLibrary }) : null);
+
+  function terrainRefFilePath(targetBoardId) {
+    const baseDir = dataDir || battlemapsDir;
+    if (!baseDir) return null;
+    const safeBoard = String(targetBoardId || "wargame").replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 64) || "wargame";
+    return path.join(baseDir, `empty-table-ref-${safeBoard}.jpg`);
+  }
 
   function requireSameOrigin(req, res) {
     const origin = req.headers.origin;
@@ -49,6 +63,8 @@ export function createWargameRouteHandler({
     if (
       !routePath.startsWith("/api/platform/battlemaps")
       && routePath !== "/api/platform/battlemap"
+      && !routePath.startsWith("/api/platform/battlemap/")
+      && !routePath.startsWith("/api/platform/wargame")
       && !routePath.startsWith("/api/platform/kits")
       && !routePath.startsWith("/api/platform/ai/models")
     ) {
@@ -630,12 +646,169 @@ export function createWargameRouteHandler({
         }
       }
 
+      // PUT /api/platform/battlemap/viewport — sync & persist Battlemap Zoom/Pan viewport to /output/ & dashboards
+      if (routePath === "/api/platform/battlemap/viewport" && req.method === "PUT") {
+        if (!requireSameOrigin(req, res)) return true;
+        const body = await parseJsonBody(req);
+        const targetBoardId = body.boardId || boardId;
+        const curSnap = platformService.getSnapshot(targetBoardId);
+        const activeSrc = curSnap?.battlemap?.src ?? null;
+        const prevVp = curSnap?.boardState?.battlemapViewport ?? null;
+        const nextVp = body.reset === true
+          ? normalizeBattlemapViewport({
+            src: activeSrc,
+            zoom: 1,
+            panX: 0.5,
+            panY: 0.5,
+            liveOutput: body.liveOutput !== undefined ? body.liveOutput !== false : (prevVp?.liveOutput !== false),
+            updatedAt: Date.now(),
+          }, activeSrc)
+          : normalizeBattlemapViewport({
+            ...(prevVp && typeof prevVp === "object" ? prevVp : {}),
+            ...(body.viewport && typeof body.viewport === "object" ? body.viewport : body),
+            src: body.viewport?.src ?? body.src ?? activeSrc,
+            updatedAt: Date.now(),
+          }, activeSrc);
+
+        const patchRes = platformService.patchBoardState(targetBoardId, {
+          battlemapViewport: nextVp,
+        });
+        const snap = patchRes?.snapshot ?? platformService.getSnapshot(targetBoardId);
+
+        if (bmLibrary && nextVp.src && body.persistMapSettings === true) {
+          await bmLibrary.recordMapSettingsBySrc(nextVp.src, {
+            zoom: nextVp.zoom,
+            panX: nextVp.panX,
+            panY: nextVp.panY,
+            liveOutput: nextVp.liveOutput,
+          }, { touchUsed: false }).catch(() => {});
+        }
+        sendJson(res, 200, { ok: true, viewport: nextVp, snapshot: snap });
+        return true;
+      }
+
+      // GET / POST / DELETE /api/platform/wargame/terrain-scan/reference — manage rectified empty-table reference JPEG
+      if (routePath === "/api/platform/wargame/terrain-scan/reference") {
+        const targetBoardId = searchParams.get("boardId") || boardId;
+        const refPath = terrainRefFilePath(targetBoardId);
+        if (req.method === "GET") {
+          const curSnap = platformService.getSnapshot(targetBoardId);
+          const fallbackCalibrationSrc = curSnap?.config?.surface?.snapshotSrc ?? null;
+          if (searchParams.get("image") === "1") {
+            if (!refPath || !existsSync(refPath)) {
+              sendJson(res, 404, { error: "No saved empty-table reference image." });
+              return true;
+            }
+            const buf = await readFile(refPath);
+            res.writeHead(200, {
+              "Content-Type": "image/jpeg",
+              "Cache-Control": "no-store",
+              "Content-Length": buf.length,
+            });
+            res.end(buf);
+            return true;
+          }
+          let savedAt = null;
+          let hasSavedRef = false;
+          if (refPath && existsSync(refPath)) {
+            const st = await stat(refPath).catch(() => null);
+            if (st && st.size > 256) {
+              hasSavedRef = true;
+              savedAt = st.mtime.toISOString();
+            }
+          }
+          sendJson(res, 200, {
+            ok: true,
+            boardId: targetBoardId,
+            hasSavedRef,
+            savedAt,
+            imageUrl: hasSavedRef
+              ? `/api/platform/wargame/terrain-scan/reference?boardId=${encodeURIComponent(targetBoardId)}&image=1&t=${encodeURIComponent(savedAt || "")}`
+              : null,
+            fallbackCalibrationSrc,
+          });
+          return true;
+        }
+        if (req.method === "POST") {
+          if (!requireSameOrigin(req, res)) return true;
+          if (!refPath) {
+            sendJson(res, 503, { error: "Wargame add-on storage directory is unavailable." });
+            return true;
+          }
+          const body = await parseJsonBody(req, { maxBytes: 12 * 1024 * 1024 });
+          const targetId = body.boardId || targetBoardId;
+          const outPath = terrainRefFilePath(targetId);
+          const rawUrl = String(body.imageDataUrl || "").trim();
+          const m = /^data:image\/(jpeg|jpg|png|webp);base64,([A-Za-z0-9+/=\s]+)$/i.exec(rawUrl);
+          if (!m) {
+            sendJson(res, 400, { error: "Valid base64 imageDataUrl is required." });
+            return true;
+          }
+          const buf = Buffer.from(m[2].replace(/\s+/g, ""), "base64");
+          if (buf.length < 256 || buf.length > 10 * 1024 * 1024) {
+            sendJson(res, 400, { error: "Invalid empty-table reference image size." });
+            return true;
+          }
+          await mkdir(path.dirname(outPath), { recursive: true });
+          await writeFile(outPath, buf);
+          const savedAt = new Date().toISOString();
+          sendJson(res, 200, {
+            ok: true,
+            boardId: targetId,
+            hasSavedRef: true,
+            savedAt,
+            imageUrl: `/api/platform/wargame/terrain-scan/reference?boardId=${encodeURIComponent(targetId)}&image=1&t=${encodeURIComponent(savedAt)}`,
+          });
+          return true;
+        }
+        if (req.method === "DELETE") {
+          if (!requireSameOrigin(req, res)) return true;
+          const body = await parseJsonBody(req).catch(() => ({}));
+          const targetId = body.boardId || targetBoardId;
+          const outPath = terrainRefFilePath(targetId);
+          if (outPath && existsSync(outPath)) {
+            await unlink(outPath).catch(() => {});
+          }
+          sendJson(res, 200, { ok: true, removed: true });
+          return true;
+        }
+      }
+
       // PUT /api/platform/battlemap — activate, update, or clear the active battlemap on the tabletop
       if (routePath === "/api/platform/battlemap" && req.method === "PUT") {
         if (!requireSameOrigin(req, res)) return true;
         const body = await parseJsonBody(req);
         const targetBoardId = body.boardId || boardId;
+        const prevSnap = platformService.getSnapshot(targetBoardId);
+        const prevSrc = prevSnap?.battlemap?.src ?? null;
         const battlemap = platformService.setBattlemap(targetBoardId, body.clear ? null : (body.battlemap ?? body));
+        if (battlemap?.src && battlemap.src !== prevSrc) {
+          // Sync viewport to newly activated map (restore explicit viewport or reset cleanly to 1x)
+          const prevVp = prevSnap?.boardState?.battlemapViewport ?? null;
+          const nextVp = body.viewport && typeof body.viewport === "object"
+            ? normalizeBattlemapViewport({ ...body.viewport, src: battlemap.src, updatedAt: Date.now() }, battlemap.src)
+            : normalizeBattlemapViewport({
+              src: battlemap.src,
+              zoom: 1,
+              panX: 0.5,
+              panY: 0.5,
+              liveOutput: prevVp?.liveOutput !== false,
+              updatedAt: Date.now(),
+            }, battlemap.src);
+          platformService.patchBoardState(targetBoardId, { battlemapViewport: nextVp });
+        } else if (!battlemap && prevSrc) {
+          const prevVp = prevSnap?.boardState?.battlemapViewport ?? null;
+          platformService.patchBoardState(targetBoardId, {
+            battlemapViewport: normalizeBattlemapViewport({
+              src: null,
+              zoom: 1,
+              panX: 0.5,
+              panY: 0.5,
+              liveOutput: prevVp?.liveOutput !== false,
+              updatedAt: Date.now(),
+            }, null),
+          });
+        }
         if (bmLibrary && battlemap?.src) {
           const settingsPatch = body.persistMapSettings && typeof body.persistMapSettings === "object"
             ? body.persistMapSettings

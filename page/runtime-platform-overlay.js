@@ -34,9 +34,15 @@ import {
   renderRealisticBrushShader,
   renderRealisticFogShader,
 } from "../../../src/app/runtime/render/runtime-fx-shader-engine.js";
+import {
+  computeBattlemapViewportTransform,
+  resolveBattlemapViewportForMap,
+} from "./domain/battlemap-viewport.js";
 
 let snapshot = null;
 let clientRole = "player-a";
+let localBattlemapViewport = null; // Dashboard-only staged/preview viewport when liveOutput is OFF
+let localBattlemapPreviewForceVisible = false; // Show staged map over live camera while DM frames next region
 let previewRuler = null; // local drag-in-progress ruler before mouseup
 let previewStamp = null; // local drag-in-progress cone/beam stamp before mouseup
 let scaleCalibrationBox = false; // shows exact 12"x12" (or 30x30cm) calibration square when toggled
@@ -273,7 +279,16 @@ function resolveBattlemapVideoFrame(media, playing) {
   return null;
 }
 
-function drawBattlemapRawToContext(c, width, height, { alpha = 1, applyBrightness = true } = {}) {
+function getEffectiveBattlemapViewport(output = false) {
+  const bm = snapshot?.battlemap;
+  if (!bm?.src) return resolveBattlemapViewportForMap(null, null);
+  if (!output && localBattlemapViewport && (!localBattlemapViewport.src || localBattlemapViewport.src === bm.src)) {
+    return resolveBattlemapViewportForMap(localBattlemapViewport, bm);
+  }
+  return resolveBattlemapViewportForMap(snapshot?.boardState?.battlemapViewport, bm);
+}
+
+function drawBattlemapRawToContext(c, width, height, { alpha = 1, applyBrightness = true, output = false } = {}) {
   const bm = snapshot?.battlemap;
   if (!bm?.src) return false;
   const media = ensureBattlemapMedia(bm);
@@ -300,23 +315,18 @@ function drawBattlemapRawToContext(c, width, height, { alpha = 1, applyBrightnes
   }
   if (!(srcW > 0 && srcH > 0)) return false;
 
-  const rotDeg = [0, 90, 180, 270].includes(Number(bm.rotationDeg)) ? Number(bm.rotationDeg) : 0;
-  const swapped = rotDeg === 90 || rotDeg === 270;
-  const targetW = swapped ? height : width;
-  const targetH = swapped ? width : height;
-  const fit = bm.fit === "cover" || bm.fit === "contain" ? bm.fit : "stretch";
-
-  let drawW = targetW;
-  let drawH = targetH;
-  if (fit === "cover") {
-    const scale = Math.max(targetW / srcW, targetH / srcH);
-    drawW = srcW * scale;
-    drawH = srcH * scale;
-  } else if (fit === "contain") {
-    const scale = Math.min(targetW / srcW, targetH / srcH);
-    drawW = srcW * scale;
-    drawH = srcH * scale;
-  }
+  const vp = getEffectiveBattlemapViewport(output);
+  const tr = computeBattlemapViewportTransform({
+    srcW,
+    srcH,
+    canvasW: width,
+    canvasH: height,
+    fit: bm.fit,
+    rotationDeg: bm.rotationDeg,
+    zoom: vp.zoom,
+    panX: vp.panX,
+    panY: vp.panY,
+  });
 
   const brightness = Number.isFinite(Number(bm.brightness)) ? Math.max(0.15, Math.min(1.35, Number(bm.brightness))) : 0.78;
   c.save();
@@ -324,12 +334,24 @@ function drawBattlemapRawToContext(c, width, height, { alpha = 1, applyBrightnes
   if (applyBrightness && brightness > 1.01) {
     c.filter = `brightness(${brightness.toFixed(2)})`;
   }
-  c.translate(width * 0.5, height * 0.5);
-  if (rotDeg) c.rotate((rotDeg * Math.PI) / 180);
-  c.drawImage(primary, -drawW * 0.5, -drawH * 0.5, drawW, drawH);
-  if (secondary && secondaryAlpha > 0.01) {
-    c.globalAlpha = alpha * secondaryAlpha;
-    c.drawImage(secondary, -drawW * 0.5, -drawH * 0.5, drawW, drawH);
+  if (tr.sourceCrop && tr.sourceCrop.dw > 0 && tr.sourceCrop.dh > 0) {
+    const { sx, sy, sw, sh, dx, dy, dw, dh } = tr.sourceCrop;
+    c.drawImage(primary, sx, sy, sw, sh, dx, dy, dw, dh);
+    if (secondary && secondaryAlpha > 0.01) {
+      c.globalAlpha = alpha * secondaryAlpha;
+      c.drawImage(secondary, sx, sy, sw, sh, dx, dy, dw, dh);
+    }
+  } else {
+    c.beginPath();
+    c.rect(0, 0, width, height);
+    c.clip();
+    c.translate(width * 0.5 + tr.offsetX, height * 0.5 + tr.offsetY);
+    if (tr.rotDeg) c.rotate((tr.rotDeg * Math.PI) / 180);
+    c.drawImage(primary, -tr.uDrawW * 0.5, -tr.uDrawH * 0.5, tr.uDrawW, tr.uDrawH);
+    if (secondary && secondaryAlpha > 0.01) {
+      c.globalAlpha = alpha * secondaryAlpha;
+      c.drawImage(secondary, -tr.uDrawW * 0.5, -tr.uDrawH * 0.5, tr.uDrawW, tr.uDrawH);
+    }
   }
   c.restore();
 
@@ -361,7 +383,13 @@ function drawBattlemapBackground(c, width, height, output) {
 
   const rawDashAlpha = Number(snapshot?.config?.surface?.dashboardBattlemapOpacity);
   const dashAlpha = Number.isFinite(rawDashAlpha) ? Math.max(0, Math.min(1, rawDashAlpha)) : 0;
-  const effectiveAlpha = output ? 1 : (liveCamVisible ? dashAlpha : (dashAlpha > 0.005 ? dashAlpha : 0.96));
+  let effectiveAlpha = output ? 1 : (liveCamVisible ? dashAlpha : (dashAlpha > 0.005 ? dashAlpha : 0.96));
+
+  // When DM is staging a zoomed viewport with Live on /output/ OFF (or using Map Pan on stage)
+  // while Live Camera is active, preview the digital battlemap cleanly over the stage!
+  if (!output && liveCamVisible && effectiveAlpha <= 0.005 && localBattlemapPreviewForceVisible) {
+    effectiveAlpha = 0.88;
+  }
 
   // When Dashboard overlay is 0% and live camera is showing, keep the live camera feed completely clean
   // (the physical table already displays the projected battlemap!), while still reporting hasBattlemap=true.
@@ -369,7 +397,7 @@ function drawBattlemapBackground(c, width, height, output) {
     return true;
   }
 
-  return drawBattlemapRawToContext(c, width, height, { alpha: effectiveAlpha, applyBrightness: true });
+  return drawBattlemapRawToContext(c, width, height, { alpha: effectiveAlpha, applyBrightness: true, output });
 }
 
 function drawFogAnimationLayer(fc, width, height, effect, now, output) {
@@ -794,9 +822,10 @@ function drawFogOfWar(c, width, height, output, now = performance.now()) {
     // while revealed areas stay 100% pure live camera! Cache static rotated battlemaps so 8MP-40MP PNGs
     // are NOT re-scaled & rotated on every single animation frame!
     const bm = snapshot?.battlemap;
+    const dmVp = getEffectiveBattlemapViewport(false);
     const isStaticBm = bm?.src && bm?.mediaType !== "video" && battlemapMedia?.el?.naturalWidth > 0;
     if (isStaticBm) {
-      const dmKey = `${bm.src}|${bm.rotationDeg ?? 0}|${bm.fit ?? "stretch"}|${fw}x${fh}`;
+      const dmKey = `${bm.src}|${bm.rotationDeg ?? 0}|${bm.fit ?? "stretch"}|${dmVp.zoom}|${dmVp.panX}|${dmVp.panY}|${fw}x${fh}`;
       if (!dmPeekCacheOffscreen) dmPeekCacheOffscreen = document.createElement("canvas");
       if (dmKey !== cachedDmPeekKey || dmPeekCacheOffscreen.width !== fw || dmPeekCacheOffscreen.height !== fh) {
         dmPeekCacheOffscreen.width = fw;
@@ -805,7 +834,7 @@ function drawFogOfWar(c, width, height, output, now = performance.now()) {
         if (dc) {
           dc.fillStyle = "#020617";
           dc.fillRect(0, 0, fw, fh);
-          drawBattlemapRawToContext(dc, fw, fh, { alpha: 1.0, applyBrightness: false });
+          drawBattlemapRawToContext(dc, fw, fh, { alpha: 1.0, applyBrightness: false, output: false });
           dc.fillStyle = "rgba(6, 12, 30, 0.36)";
           dc.fillRect(0, 0, fw, fh);
           cachedDmPeekKey = dmKey;
@@ -815,7 +844,7 @@ function drawFogOfWar(c, width, height, output, now = performance.now()) {
     } else {
       fc.fillStyle = "#020617";
       fc.fillRect(0, 0, fw, fh);
-      drawBattlemapRawToContext(fc, fw, fh, { alpha: 1.0, applyBrightness: false });
+      drawBattlemapRawToContext(fc, fw, fh, { alpha: 1.0, applyBrightness: false, output: false });
       fc.fillStyle = "rgba(6, 12, 30, 0.36)";
       fc.fillRect(0, 0, fw, fh);
     }
@@ -3326,7 +3355,45 @@ function getCutoutHatchCanvas() {
   return cutoutHatchCanvas;
 }
 
+function isCutoutPolygonStamp(stamp) {
+  return Boolean(stamp?.kind === "cutout" && stamp.sourceTag === "cutout-poly");
+}
+
+function isCutoutHoleStamp(stamp) {
+  return Boolean(stamp?.kind === "cutout" && typeof stamp.sourceTag === "string" && stamp.sourceTag.startsWith("cutout-hole:"));
+}
+
+function isCutoutEraseStamp(stamp) {
+  return Boolean(stamp?.kind === "cutout" && stamp.sourceTag === "cutout-erase");
+}
+
 function drawSingleCutoutShape(ctx, stamp, width, height, phys, { fillStyle = "#000000", strokeStyle = null, strokeOnly = false } = {}) {
+  // Complex 3D scanned cutout silhouette polygon (or interior courtyard hole polygon)
+  if (isCutoutPolygonStamp(stamp) || isCutoutHoleStamp(stamp)) {
+    const pts = Array.isArray(stamp.points) ? stamp.points : [];
+    if (pts.length < 3) return;
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(pts[0][0] * width, pts[0][1] * height);
+    for (let i = 1; i < pts.length; i++) {
+      ctx.lineTo(pts[i][0] * width, pts[i][1] * height);
+    }
+    ctx.closePath();
+    if (!strokeOnly) {
+      ctx.fillStyle = fillStyle;
+      ctx.fill();
+    }
+    if (strokeStyle) {
+      ctx.strokeStyle = strokeStyle;
+      ctx.lineWidth = strokeOnly ? 2 : 1.5;
+      ctx.setLineDash([6, 4]);
+      ctx.lineJoin = "round";
+      ctx.stroke();
+    }
+    ctx.restore();
+    return;
+  }
+
   if (stamp.cutoutShape === "brush") {
     const pts = Array.isArray(stamp.points) && stamp.points.length ? stamp.points : (stamp.center ? [stamp.center] : []);
     if (!pts.length) return;
@@ -3364,6 +3431,13 @@ function drawSingleCutoutShape(ctx, stamp, width, height, phys, { fillStyle = "#
       if (pts.length === 1) {
         ctx.beginPath();
         ctx.arc(pts[0][0] * width, pts[0][1] * height, brushPx * 0.5, 0, Math.PI * 2);
+        ctx.stroke();
+      } else if (isCutoutEraseStamp(stamp)) {
+        ctx.beginPath();
+        ctx.moveTo(pts[0][0] * width, pts[0][1] * height);
+        for (let i = 1; i < pts.length; i++) {
+          ctx.lineTo(pts[i][0] * width, pts[i][1] * height);
+        }
         ctx.stroke();
       } else {
         let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
@@ -3410,22 +3484,13 @@ function drawManualCutouts(c, width, height, output = false) {
     ...(previewStamp?.kind === "cutout" ? [previewStamp] : []),
   ];
   if (!cutouts.length) return;
+  const hasPositive = cutouts.some(st => !isCutoutHoleStamp(st) && !isCutoutEraseStamp(st));
+  if (!hasPositive) return;
   const phys = snapshot?.config?.physicalSize ?? { width: 44, height: 30, unit: "in" };
 
-  if (output) {
-    // On /output/ projector: solid pure #000000 blackout so ZERO light falls onto physical buildings!
-    c.save();
-    c.globalCompositeOperation = "source-over";
-    c.globalAlpha = 1;
-    for (const st of cutouts) {
-      drawSingleCutoutShape(c, st, width, height, phys, { fillStyle: "#000000" });
-    }
-    c.restore();
-    return;
-  }
-
-  // On Dashboard: composite overlapping cutouts cleanly via offscreen mask so overlapping shapes
-  // form ONE smooth dark-hatched blackout layer while keeping individual outlines crisp & editable.
+  // Composite ALL cutouts (manual rects, manual brushes, 3D scanned polygons, interior courtyard holes,
+  // and Cutout Eraser strokes) in chronological order on an offscreen mask canvas so holes & erases
+  // carve cleanly on BOTH /output/ (pure #000000) and Dashboard (unified diagonal hatch).
   if (typeof document !== "undefined") {
     if (!cutoutMaskOffscreen) cutoutMaskOffscreen = document.createElement("canvas");
     if (cutoutMaskOffscreen.width !== width || cutoutMaskOffscreen.height !== height) {
@@ -3435,31 +3500,56 @@ function drawManualCutouts(c, width, height, output = false) {
     const mc = cutoutMaskOffscreen.getContext("2d");
     if (mc) {
       mc.clearRect(0, 0, width, height);
-      mc.globalCompositeOperation = "source-over";
       for (const st of cutouts) {
+        const isSubtractive = isCutoutHoleStamp(st) || isCutoutEraseStamp(st);
+        mc.globalCompositeOperation = isSubtractive ? "destination-out" : "source-over";
         drawSingleCutoutShape(mc, st, width, height, phys, { fillStyle: "#ffffff" });
       }
       mc.globalCompositeOperation = "source-in";
-      const hatch = getCutoutHatchCanvas();
-      mc.fillStyle = (hatch && mc.createPattern(hatch, "repeat")) || "rgba(8, 12, 22, 0.78)";
+      if (output) {
+        mc.fillStyle = "#000000";
+      } else {
+        const hatch = getCutoutHatchCanvas();
+        mc.fillStyle = (hatch && mc.createPattern(hatch, "repeat")) || "rgba(8, 12, 22, 0.78)";
+      }
       mc.fillRect(0, 0, width, height);
       mc.globalCompositeOperation = "source-over";
       c.save();
+      c.globalCompositeOperation = "source-over";
+      c.globalAlpha = 1;
       c.drawImage(cutoutMaskOffscreen, 0, 0, width, height);
       c.restore();
     }
   } else {
+    c.save();
+    c.globalCompositeOperation = "source-over";
+    c.globalAlpha = 1;
     for (const st of cutouts) {
-      drawSingleCutoutShape(c, st, width, height, phys, { fillStyle: "rgba(8, 12, 22, 0.78)" });
+      if (isCutoutHoleStamp(st) || isCutoutEraseStamp(st)) continue;
+      drawSingleCutoutShape(c, st, width, height, phys, {
+        fillStyle: output ? "#000000" : "rgba(8, 12, 22, 0.78)",
+      });
     }
+    c.restore();
   }
+
+  if (output) return;
 
   // Crisp dashed outlines on Dashboard (bright cyan when selected or actively previewing)
   for (const st of cutouts) {
+    if (isCutoutHoleStamp(st)) continue;
     const isSel = selectedObject?.kind === "stamp" && selectedObject.id === st.id;
     const isPrev = st.id === "preview-stamp";
-    const outline = (isSel || isPrev) ? "#38bdf8" : "rgba(226, 232, 240, 0.85)";
-    if (st.cutoutShape !== "brush" || isSel || isPrev) {
+    if (isCutoutEraseStamp(st)) {
+      if (isPrev) {
+        drawSingleCutoutShape(c, st, width, height, phys, { strokeStyle: "#38bdf8", strokeOnly: true });
+      }
+      continue;
+    }
+    const outline = (isSel || isPrev)
+      ? "#38bdf8"
+      : (isCutoutPolygonStamp(st) ? "rgba(148, 163, 184, 0.72)" : "rgba(226, 232, 240, 0.85)");
+    if (st.cutoutShape !== "brush" || isCutoutPolygonStamp(st) || isSel || isPrev) {
       drawSingleCutoutShape(c, st, width, height, phys, { strokeStyle: outline, strokeOnly: true });
     }
   }
@@ -3781,6 +3871,32 @@ const api = {
   },
   setPendingFrontPreview(next) {
     pendingFrontPreview = next && typeof next === "object" ? next : null;
+  },
+  setLocalBattlemapViewport(vp, { forcePreviewVisible = false } = {}) {
+    localBattlemapViewport = vp && typeof vp === "object" ? { ...vp } : null;
+    localBattlemapPreviewForceVisible = Boolean(forcePreviewVisible);
+  },
+  getEffectiveBattlemapViewport(output = false) {
+    return getEffectiveBattlemapViewport(output);
+  },
+  getBattlemapMediaInfo() {
+    const bm = snapshot?.battlemap;
+    if (!bm?.src) return null;
+    const media = ensureBattlemapMedia(bm);
+    if (!media) return null;
+    const el = media.mediaType === "video"
+      ? (media.el?.videoWidth > 0 ? media.el : (media.hasLastFrame ? media.lastFrameCanvas : null))
+      : (media.el?.naturalWidth > 0 ? media.el : null);
+    const width = media.mediaType === "video" ? (el?.videoWidth || el?.width || 0) : (el?.naturalWidth || 0);
+    const height = media.mediaType === "video" ? (el?.videoHeight || el?.height || 0) : (el?.naturalHeight || 0);
+    return {
+      src: media.src,
+      mediaType: media.mediaType,
+      el,
+      width,
+      height,
+      ready: Boolean(el && width > 0 && height > 0),
+    };
   },
   renderProjectorOverlayMask,
   renderBrushEffectPreview,

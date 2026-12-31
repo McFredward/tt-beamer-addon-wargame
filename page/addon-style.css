@@ -2549,3 +2549,300 @@
   gap: 6px;
   text-decoration: none;
 }
+
+/* =========================================================================
+   Battlemap Zoom & Pan Navigator + Floating Stage PiP Minimap
+   ========================================================================= */
+
+.platform-zoom-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.platform-zoom-minimap-wrap {
+  position: relative;
+  width: 100%;
+  border-radius: var(--rd-r-sm, 8px);
+  border: 1px solid var(--c-border-str);
+  background: #060912;
+  overflow: hidden;
+  user-select: none;
+  touch-action: none;
+}
+
+.platform-zoom-minimap-canvas {
+  display: block;
+  width: 100%;
+  height: 150px;
+  touch-action: none;
+}
+
+.platform-zoom-mode-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 2px;
+}
+
+.dir-obsidian label.platform-zoom-live-toggle {
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 7px;
+  margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--c-text);
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+}
+
+.dir-obsidian label.platform-zoom-live-toggle input[type="checkbox"] {
+  margin: 0;
+  flex: 0 0 auto;
+  cursor: pointer;
+}
+
+.platform-zoom-staged-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: var(--rd-r-sm, 8px);
+  border: 1px solid rgba(245, 158, 11, 0.52);
+  background: rgba(245, 158, 11, 0.11);
+}
+
+.platform-zoom-staged-bar[hidden] {
+  display: none !important;
+}
+
+.platform-zoom-staged-hint {
+  font-size: 11.5px;
+  font-weight: 550;
+  color: var(--c-text);
+}
+
+.platform-zoom-staged-btns {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.platform-zoom-staged-btns .rd-btn {
+  flex: 1 1 auto;
+}
+
+/* Floating Interactive Stage Picture-in-Picture Minimap */
+.dir-obsidian .projection-area > #platform-stage-zoom-pip,
+#platform-stage-zoom-pip.platform-stage-zoom-pip {
+  position: absolute;
+  top: auto;
+  left: auto;
+  right: 14px;
+  bottom: 14px;
+  z-index: 42;
+  width: 232px;
+  max-width: calc(100% - 28px);
+  height: auto;
+  max-height: 260px;
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
+  border-radius: var(--rd-r-md, 10px);
+  border: 1px solid var(--c-border-str);
+  background: color-mix(in srgb, var(--c-bg-raised, #111622) 94%, transparent);
+  backdrop-filter: blur(8px);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+  overflow: hidden;
+  color: var(--c-text);
+}
+
+#platform-stage-zoom-pip[hidden],
+body[data-output-role="final-output"] #platform-stage-zoom-pip,
+body[data-ssr-tab="true"] #platform-stage-zoom-pip {
+  display: none !important;
+}
+
+body.platform-mobile-fullscreen-stage .projection-area > #platform-stage-zoom-pip {
+  bottom: 72px;
+}
+
+body[data-platform-map-pan="1"] .projection-area .stage {
+  cursor: grab;
+}
+
+body[data-platform-map-pan="dragging"] .projection-area .stage {
+  cursor: grabbing;
+}
+
+#platform-stage-zoom-pip.is-staged {
+  border-color: rgba(245, 158, 11, 0.78);
+}
+
+.dir-obsidian .projection-area > #platform-stage-zoom-pip.is-collapsed,
+#platform-stage-zoom-pip.is-collapsed {
+  width: auto;
+}
+
+.platform-zoom-pip-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--c-border);
+  background: color-mix(in srgb, var(--c-surface, #161b26) 90%, transparent);
+  flex: 0 0 auto;
+}
+
+#platform-stage-zoom-pip.is-collapsed .platform-zoom-pip-head {
+  border-bottom: 0;
+}
+
+.platform-zoom-pip-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 650;
+  white-space: nowrap;
+}
+
+.platform-zoom-pip-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: #94a3b8;
+  flex: 0 0 auto;
+}
+
+.platform-zoom-pip-dot.is-live {
+  background: #22c55e;
+  box-shadow: 0 0 6px rgba(34, 197, 94, 0.75);
+}
+
+.platform-zoom-pip-dot.is-staged {
+  background: #f59e0b;
+  box-shadow: 0 0 6px rgba(245, 158, 11, 0.8);
+}
+
+.platform-zoom-pip-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.dir-obsidian #platform-stage-zoom-pip button.platform-zoom-pip-btn {
+  min-width: 24px;
+  min-height: 0;
+  height: 22px;
+  padding: 0 6px;
+  border-radius: 5px;
+  border: 1px solid var(--c-border-str);
+  background: var(--c-surface-2);
+  color: var(--c-text);
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.dir-obsidian #platform-stage-zoom-pip button.platform-zoom-pip-btn:hover {
+  border-color: var(--c-accent);
+  background: var(--c-surface-3);
+}
+
+.platform-zoom-pip-body {
+  padding: 7px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+
+.platform-zoom-pip-body[hidden] {
+  display: none !important;
+}
+
+.platform-zoom-pip-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.platform-zoom-pip-actions[hidden] {
+  display: none !important;
+}
+
+.dir-obsidian #platform-stage-zoom-pip button.platform-zoom-pip-apply {
+  flex: 1 1 auto;
+  min-height: 28px;
+  height: 28px;
+  padding: 4px 8px;
+  font-size: 11.5px;
+}
+
+.dir-obsidian #platform-stage-zoom-pip button.platform-zoom-pip-discard {
+  min-height: 28px;
+  height: 28px;
+  padding: 4px 8px;
+  font-size: 11.5px;
+}
+
+@media (max-width: 720px) {
+  .dir-obsidian .projection-area > #platform-stage-zoom-pip,
+  #platform-stage-zoom-pip.platform-stage-zoom-pip {
+    width: 176px;
+    right: 8px;
+    bottom: 8px;
+  }
+}
+
+/* =========================================================================
+   Auto 3D Environment Terrain Cutout Scan Card
+   ========================================================================= */
+
+.platform-cutout-scan-card {
+  margin-top: 6px;
+  padding: 9px 10px;
+  border-radius: var(--rd-r-sm, 8px);
+  border: 1px solid var(--c-border-str);
+  background: color-mix(in srgb, var(--c-surface-2) 72%, var(--c-surface));
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.platform-cutout-scan-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12.5px;
+}
+
+.platform-cutout-scan-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.platform-cutout-scan-actions .rd-btn {
+  flex: 1 1 120px;
+}
+
+.platform-cutout-scan-status {
+  color: var(--c-text);
+  font-weight: 550;
+}
